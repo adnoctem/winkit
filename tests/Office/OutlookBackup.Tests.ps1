@@ -5,7 +5,7 @@
 param ()
 
 BeforeAll {
-  Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
+  Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force
   $script:BackupScript = Join-Path $PSScriptRoot '../../scripts/Office/Backup-Outlook.ps1'
 }
 

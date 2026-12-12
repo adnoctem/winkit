@@ -5,7 +5,7 @@
 param ()
 
 BeforeAll {
-  Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
+  Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force
   $script:ScriptPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $PSScriptRoot '../../scripts/Administration/Show-UserDataInventory.ps1'))
   $script:Content = Get-Content -LiteralPath $script:ScriptPath -Raw
   $script:Ast = [Management.Automation.Language.Parser]::ParseFile($script:ScriptPath, [ref]$null, [ref]$null)
@@ -18,7 +18,7 @@ BeforeAll {
 Describe 'Show-UserDataInventory conventions' {
   It 'pins the module and exposes the inventory surface' {
     $script:Content | Should -Match '#Requires -Version 5.1'
-    $script:Content | Should -Match "RequiredVersion = '0.5.1'"
+    $script:Content | Should -Match "RequiredVersion = '0.5.2'"
     $script:Content | Should -Match 'SupportsShouldProcess = \$true'
     $script:Content | Should -Match 'Server Core: supported'
     $script:Content | Should -Match 'SYSTEM-account execution: not supported'
@@ -667,7 +667,7 @@ Describe 'Show-UserDataInventory final pass' {
     $errors = $null
     $null = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errors)
     @($errors).Count | Should -Be 0
-    $text | Should -Match 'Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1'
+    $text | Should -Match 'Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2'
 
     # Run it with robocopy mocked; the module import is dropped so the mock is not replaced.
     $folder = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))

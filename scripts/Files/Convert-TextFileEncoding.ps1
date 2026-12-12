@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.1' }
+#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.2' }
 
 <#
 .SYNOPSIS
@@ -108,7 +108,7 @@ param (
   [switch]$NoRecurse
 )
 
-Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
+Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force
 
 function Get-TextEncoding {
   param (

@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.1' }
+#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.2' }
 
 <#
 .SYNOPSIS
@@ -214,7 +214,7 @@ param (
   $PassThru
 )
 
-Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
+Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force
 
 $ErrorActionPreference = 'Stop'
 
@@ -2118,7 +2118,7 @@ function ConvertTo-DataInventoryFinalPassScript {
   $_removeLines = @($FinalPass.RemoveCommands | ForEach-Object { "  $_" }) -join "`r`n"
   $_lines = @(
     '#Requires -Version 5.1',
-    "#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.1' }",
+    "#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.2' }",
     '',
     '<#',
     '.SYNOPSIS',
@@ -2165,7 +2165,7 @@ function ConvertTo-DataInventoryFinalPassScript {
     '  $Apply',
     ')',
     '',
-    'Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force',
+    'Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force',
     '',
     "`$ErrorActionPreference = 'Stop'",
     ('$_blockers = @({0})' -f (@($FinalPass.Blockers | ForEach-Object { Format-DataInventoryLiteral -Value $_ }) -join ', ')),
