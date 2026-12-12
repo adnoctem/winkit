@@ -385,161 +385,166 @@ $aiSettings = @(
   }
 )
 
-if ($ExportState) {
-  if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportState.' -Color Red; exit 1 }
-  if ($ExportTemplate) { Write-Log -Message '-ExportTemplate cannot be combined with -ExportState.' -Color Red; exit 1 }
-  if ($Undo) { Write-Log -Message '-Undo cannot be combined with -ExportState.' -Color Red; exit 1 }
-  $_currentState = Export-RegistrySettingState -Settings $aiSettings
-  if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
-    $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
-    $_currentState | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
-    Write-Log -Message "Current AI settings exported to: $_exportPath" -Color Green
-  }
-  else { $_currentState | ConvertTo-FormattedJson -Depth 3 }
-  exit 0
+$mountedHere = $false
+if ($WhatIfPreference -and -not $ExportTemplate) {
+  $DryRun = $true
 }
 
-if ($ExportTemplate) {
-  if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportTemplate.' -Color Red; exit 1 }
-
-  if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
-    $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
-    $aiSettings | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
-    Write-Log -Message "Default AI settings exported to: $_exportPath" -Color Green
-  }
-  else {
-    $aiSettings | ConvertTo-FormattedJson -Depth 3
-  }
-  exit 0
-}
-
-if ($PSBoundParameters.ContainsKey('Config')) {
-  if ([string]::IsNullOrWhiteSpace($Config)) {
-    Write-Log -Message '-Config requires a path to a JSON file.' -Color Red
-    exit 1
-  }
-
-  $_configPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Config)
-
-  if (-not (Test-Path -LiteralPath $_configPath)) {
-    Write-Log -Message "Config file not found: '$_configPath'" -Color Red
-    exit 1
-  }
-
-  try {
-    $_jsonContent = Get-Content -LiteralPath $_configPath -Raw -ErrorAction Stop
-    $_overrides = ConvertFrom-Json -InputObject $_jsonContent -ErrorAction Stop
-
-    if ($_overrides -isnot [array]) {
-      $_overrides = @($_overrides)
-    }
-  }
-  catch {
-    Write-Log -Message "Failed to parse config file '$_configPath': $_" -Color Red
-    exit 1
-  }
-
-  Write-Log -Message "Merging config: $_configPath`n" -Color Yellow
-  Merge-ObjectArrays -Base $aiSettings -Overrides $_overrides
-  Write-Log -Message "  -> $($_overrides.Count) override(s) processed`n" -Color Gray
-}
-
-$_eligibleSettings = @($aiSettings | Where-Object {
-    (-not $_.ContainsKey('MinBuild') -or $currentBuild -ge $_.MinBuild) -and
-    (-not $_.ContainsKey('MaxBuild') -or $currentBuild -le $_.MaxBuild)
-  })
-
-$_skippedSettings = @($aiSettings | Where-Object {
-    ($_.ContainsKey('MinBuild') -and $currentBuild -lt $_.MinBuild) -or
-    ($_.ContainsKey('MaxBuild') -and $currentBuild -gt $_.MaxBuild)
-  })
-
-foreach ($_entry in $_skippedSettings) {
-  Write-Log -Message "Skipping AI setting '$($_entry.Name)' on build $currentBuild - $($_entry.Description)" -Color Yellow
-}
-
-if ($_eligibleSettings.Count -eq 0) {
-  Write-Log -Message "No AI settings apply to Windows build $currentBuild." -Color Yellow
-  exit 0
-}
-
-if ($SysPrep) {
-  $_whatIfBackup = $WhatIfPreference
-  $WhatIfPreference = $false
-  $mountResult = Mount-DefaultUserHive
-  $WhatIfPreference = $_whatIfBackup
-
-  if (-not $mountResult) {
-    Write-Log -Message 'Failed to mount the default user hive. Ensure you are running elevated and C:\Users\Default\NTUSER.DAT exists.' -Color Red
-    exit 1
-  }
-}
-
-$targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
-$anyChanges = $false
-
-foreach ($entry in $_eligibleSettings) {
-  $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-
-  if ($Undo -and $null -eq $entry.Default) {
-    Write-Log -Message "$targetLabel AI setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
-      continue
+try {
+  if ($SysPrep -and -not $WhatIfPreference -and -not $ExportTemplate) {
+    if (-not $PSCmdlet.ShouldProcess('Default user profile', 'Load hive for registry settings')) {
+      return
     }
 
-    $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
-  }
-  else {
-    Write-Log -Message "$targetLabel AI setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
-      continue
-    }
-
-    $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-  }
-
-  if ($result) {
-    Write-Log -Message "  -> $($result.Status)" -Color Gray
-    if ($result.Status -in @('Created', 'Updated', 'Removed')) {
-      $anyChanges = $true
+    $mountedHere = Mount-DefaultUserHive -Confirm:$false -ErrorAction Stop
+    if (-not $mountedHere) {
+      throw 'Could not mount the default user hive.'
     }
   }
+
+  if ($ExportState) {
+    if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportState.' -Color Red; exit 1 }
+    if ($ExportTemplate) { Write-Log -Message '-ExportTemplate cannot be combined with -ExportState.' -Color Red; exit 1 }
+    if ($Undo) { Write-Log -Message '-Undo cannot be combined with -ExportState.' -Color Red; exit 1 }
+    $_currentState = Export-RegistrySettingState -Settings $aiSettings
+    if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
+      $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
+      $_currentState | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
+      Write-Log -Message "Current AI settings exported to: $_exportPath" -Color Green
+    }
+    else { $_currentState | ConvertTo-FormattedJson -Depth 3 }
+    exit 0
+  }
+
+  if ($ExportTemplate) {
+    if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportTemplate.' -Color Red; exit 1 }
+
+    if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
+      $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
+      $aiSettings | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
+      Write-Log -Message "Default AI settings exported to: $_exportPath" -Color Green
+    }
+    else {
+      $aiSettings | ConvertTo-FormattedJson -Depth 3
+    }
+    exit 0
+  }
+
+  if ($PSBoundParameters.ContainsKey('Config')) {
+    if ([string]::IsNullOrWhiteSpace($Config)) {
+      Write-Log -Message '-Config requires a path to a JSON file.' -Color Red
+      exit 1
+    }
+
+    $_configPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Config)
+
+    if (-not (Test-Path -LiteralPath $_configPath)) {
+      Write-Log -Message "Config file not found: '$_configPath'" -Color Red
+      exit 1
+    }
+
+    try {
+      $_jsonContent = Get-Content -LiteralPath $_configPath -Raw -ErrorAction Stop
+      $_overrides = ConvertFrom-Json -InputObject $_jsonContent -ErrorAction Stop
+
+      if ($_overrides -isnot [array]) {
+        $_overrides = @($_overrides)
+      }
+    }
+    catch {
+      Write-Log -Message "Failed to parse config file '$_configPath': $_" -Color Red
+      exit 1
+    }
+
+    Write-Log -Message "Merging config: $_configPath`n" -Color Yellow
+    Merge-ObjectArrays -Base $aiSettings -Overrides $_overrides
+    Write-Log -Message "  -> $($_overrides.Count) override(s) processed`n" -Color Gray
+  }
+
+  $_eligibleSettings = @($aiSettings | Where-Object {
+      (-not $_.ContainsKey('MinBuild') -or $currentBuild -ge $_.MinBuild) -and
+      (-not $_.ContainsKey('MaxBuild') -or $currentBuild -le $_.MaxBuild)
+    })
+
+  $_skippedSettings = @($aiSettings | Where-Object {
+      ($_.ContainsKey('MinBuild') -and $currentBuild -lt $_.MinBuild) -or
+      ($_.ContainsKey('MaxBuild') -and $currentBuild -gt $_.MaxBuild)
+    })
+
+  foreach ($_entry in $_skippedSettings) {
+    Write-Log -Message "Skipping AI setting '$($_entry.Name)' on build $currentBuild - $($_entry.Description)" -Color Yellow
+  }
+
+  if ($_eligibleSettings.Count -eq 0) {
+    Write-Log -Message "No AI settings apply to Windows build $currentBuild." -Color Yellow
+    exit 0
+  }
+
+  $targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
+  $anyChanges = $false
+
+  foreach ($entry in $_eligibleSettings) {
+    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+
+    if ($Undo -and $null -eq $entry.Default) {
+      Write-Log -Message "$targetLabel AI setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
+      if ($DryRun) {
+        Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
+        continue
+      }
+
+      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+    }
+    else {
+      Write-Log -Message "$targetLabel AI setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
+      if ($DryRun) {
+        Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
+        continue
+      }
+
+      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
+    }
+
+    if ($result) {
+      Write-Log -Message "  -> $($result.Status)" -Color Gray
+      if ($result.Status -in @('Created', 'Updated', 'Removed')) {
+        $anyChanges = $true
+      }
+    }
+    else {
+      Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
+    }
+  }
+
+  if ($DryRun) {
+    Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow
+  }
+  elseif ($anyChanges) {
+    if ($Undo) {
+      Write-Log -Message "`nAI settings managed by this script have been removed." -Color Green
+    }
+    else {
+      Write-Log -Message "`nAI settings have been applied." -Color Green
+    }
+
+    if ($SysPrep) {
+      Write-Log -Message 'HKCU-backed settings were written to the default user profile hive - new user profiles will inherit them.' -Color Yellow
+    }
+    else {
+      Write-Log -Message 'Restart Windows or sign out and back in for all policy changes to take effect.' -Color Yellow
+    }
+  }
   else {
-    Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
+    Write-Log -Message "`nAll registry values were already at the desired target - nothing to do." -Color Green
+  }
+  $_operationResults = @(ConvertTo-RegistrySettingResult -Settings $_eligibleSettings -Undo:$Undo -DryRun:$DryRun)
+}
+finally {
+  if ($mountedHere) {
+    Dismount-DefaultUserHive -Confirm:$false -ErrorAction Stop
   }
 }
 
-if ($SysPrep) {
-  $_whatIfBackup = $WhatIfPreference
-  $WhatIfPreference = $false
-  Dismount-DefaultUserHive
-  $WhatIfPreference = $_whatIfBackup
-}
-
-if ($DryRun) {
-  Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow
-}
-elseif ($anyChanges) {
-  if ($Undo) {
-    Write-Log -Message "`nAI settings managed by this script have been removed." -Color Green
-  }
-  else {
-    Write-Log -Message "`nAI settings have been applied." -Color Green
-  }
-
-  if ($SysPrep) {
-    Write-Log -Message 'HKCU-backed settings were written to the default user profile hive - new user profiles will inherit them.' -Color Yellow
-  }
-  else {
-    Write-Log -Message 'Restart Windows or sign out and back in for all policy changes to take effect.' -Color Yellow
-  }
-}
-else {
-  Write-Log -Message "`nAll registry values were already at the desired target - nothing to do." -Color Green
-}
-$_operationResults = @(ConvertTo-RegistrySettingResult -Settings $_eligibleSettings -Undo:$Undo -DryRun:$DryRun)
 $_operationLog = Write-OperationResultLog -Results $_operationResults -ScriptName 'Configure-AI' -Name 'winkit'
 if ($_operationLog) {
   Write-Log -Message "Operation log: $_operationLog" -Color Gray
