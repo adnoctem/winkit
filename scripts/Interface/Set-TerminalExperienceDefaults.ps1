@@ -127,28 +127,26 @@ function Set-TerminalRegistryValue {
   )
 
   $_target = "$Path\$Name"
-  if ($DryRun) {
-    Add-OperationResult -Results $Results -Target $_target -Scope $Scope -Action 'SetValue' -Status 'Skipped' -Detail 'DryRun'
-    return
+  $fields = @{
+    Target = $_target
+    Scope  = $Scope
+    Action = 'SetValue'
   }
 
-  if (-not $PSCmdlet.ShouldProcess($_target, "Set terminal default value to $Value")) {
-    Add-OperationResult -Results $Results -Target $_target -Scope $Scope -Action 'SetValue' -Status 'Skipped' -Detail 'WhatIf'
-    return
+  if ($DryRun -or -not $PSCmdlet.ShouldProcess($_target, "Set terminal default value to $Value")) {
+    $reason = if ($WhatIfPreference -or $DryRun) { 'WhatIf' } else { 'Declined' }
+    $outcome = ConvertTo-RegistryOperationResult @fields -Skipped -SkippedReason $reason
   }
-
-  try {
-    $_result = Set-RegistryValue -Path $Path -Name $Name -Value $Value -Type $Type
-    if ($_result) {
-      Add-OperationResult -Results $Results -Target $_target -Scope $Scope -Action 'SetValue' -Status $_result.Status -Detail 'Terminal delegation default applied.'
+  else {
+    try {
+      $operation = Set-RegistryValue -Path $Path -Name $Name -Value $Value -Type $Type -Confirm:$false -ErrorAction Stop
+      $outcome = ConvertTo-RegistryOperationResult @fields -InputObject $operation -Detail 'Terminal delegation default applied.' -ErrorAction Stop
     }
-    else {
-      Add-OperationResult -Results $Results -Target $_target -Scope $Scope -Action 'SetValue' -Status 'Failed' -Detail 'Set-RegistryValue returned no result.'
+    catch {
+      $outcome = ConvertTo-RegistryOperationResult @fields -ErrorMessage $_.Exception.Message
     }
   }
-  catch {
-    Add-OperationResult -Results $Results -Target $_target -Scope $Scope -Action 'SetValue' -Status 'Failed' -Detail $_.Exception.Message
-  }
+  $null = $Results.Add($outcome)
 }
 
 function Set-TerminalExperienceHive {
@@ -256,20 +254,14 @@ if ($DefaultUser) {
     Add-OperationResult -Results $results -Target 'Registry::HKEY_USERS\DefaultUser' -Scope 'DefaultUser' -Action 'SetValue' -Status 'Skipped' -Detail 'WhatIf'
   }
   else {
-    $_whatIfBackup = $WhatIfPreference
-    $WhatIfPreference = $false
-    $_mountResult = Mount-DefaultUserHive -Confirm:$false
-    $WhatIfPreference = $_whatIfBackup
+    $_mountResult = Mount-DefaultUserHive -Confirm:$false -ErrorAction Stop
 
     if ($_mountResult) {
       try {
         Set-TerminalExperienceHive -Results $results -Scope 'DefaultUser' -BasePath 'Registry::HKEY_USERS\DefaultUser' -WhatIf:$WhatIfPreference
       }
       finally {
-        $_whatIfBackup = $WhatIfPreference
-        $WhatIfPreference = $false
-        Dismount-DefaultUserHive -Confirm:$false
-        $WhatIfPreference = $_whatIfBackup
+        Dismount-DefaultUserHive -Confirm:$false -ErrorAction Stop
       }
     }
     else {

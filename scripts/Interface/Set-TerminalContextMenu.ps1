@@ -409,22 +409,8 @@ function Get-TerminalProfileEntries {
   return @($_entries)
 }
 
-function Add-ResultFromRegistryOperation {
-  param(
-    [System.Collections.IList]$Results,
-    [string]$Target,
-    [string]$Action,
-    [object]$Operation,
-    [string]$Detail
-  )
-
-  $_status = if ($Operation -and $Operation.Status) { $Operation.Status } else { 'Failed' }
-  Add-OperationResult -Results $Results -Target $Target -Source 'Registry' -Scope $Scope -Action $Action -Status $_status -Detail $Detail
-}
-
 function Set-ContextMenuValue {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Internal helper delegates registry writes to winkit ShouldProcess-aware helpers.')]
-  [CmdletBinding()]
+  [CmdletBinding(SupportsShouldProcess = $true)]
   param(
     [System.Collections.IList]$Results,
     [string]$Path,
@@ -434,30 +420,53 @@ function Set-ContextMenuValue {
     [Microsoft.Win32.RegistryValueKind]$Type = [Microsoft.Win32.RegistryValueKind]::String
   )
 
-  if ($DryRun) {
-    Add-OperationResult -Results $Results -Target "$Path\$Name" -Source 'Registry' -Scope $Scope -Action 'SetValue' -Status 'Skipped' -Detail 'DryRun'
-    return
+  $fields = @{
+    Target = "$Path\$Name"
+    Scope  = $Scope
+    Action = 'SetValue'
   }
-
-  $_operation = Set-RegistryValue -Path $Path -Name $Name -Value $Value -Type $Type -WhatIf:$WhatIfPreference
-  Add-ResultFromRegistryOperation -Results $Results -Target "$Path\$Name" -Action 'SetValue' -Operation $_operation -Detail $Value
+  if ($DryRun -or -not $PSCmdlet.ShouldProcess($fields.Target, $fields.Action)) {
+    $reason = if ($WhatIfPreference -or $DryRun) { 'WhatIf' } else { 'Declined' }
+    $outcome = ConvertTo-RegistryOperationResult @fields -Skipped -SkippedReason $reason
+  }
+  else {
+    try {
+      $operation = Set-RegistryValue -Path $Path -Name $Name -Value $Value -Type $Type -Confirm:$false -ErrorAction Stop
+      $outcome = ConvertTo-RegistryOperationResult @fields -InputObject $operation -Detail ([string]$Value) -ErrorAction Stop
+    }
+    catch {
+      $outcome = ConvertTo-RegistryOperationResult @fields -ErrorMessage $_.Exception.Message
+    }
+  }
+  $null = $Results.Add($outcome)
 }
 
 function Remove-ContextMenuKey {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Internal helper delegates registry removal to winkit ShouldProcess-aware helpers.')]
-  [CmdletBinding()]
+  [CmdletBinding(SupportsShouldProcess = $true)]
   param(
     [System.Collections.IList]$Results,
     [string]$Path
   )
 
-  if ($DryRun) {
-    Add-OperationResult -Results $Results -Target $Path -Source 'Registry' -Scope $Scope -Action 'RemoveKey' -Status 'Skipped' -Detail 'DryRun'
-    return
+  $fields = @{
+    Target = $Path
+    Scope  = $Scope
+    Action = 'RemoveKey'
   }
-
-  $_operation = Remove-RegistryKey -Path $Path -Recurse -WhatIf:$WhatIfPreference
-  Add-ResultFromRegistryOperation -Results $Results -Target $Path -Action 'RemoveKey' -Operation $_operation -Detail 'Terminal context menu key'
+  if ($DryRun -or -not $PSCmdlet.ShouldProcess($fields.Target, $fields.Action)) {
+    $reason = if ($WhatIfPreference -or $DryRun) { 'WhatIf' } else { 'Declined' }
+    $outcome = ConvertTo-RegistryOperationResult @fields -Skipped -SkippedReason $reason
+  }
+  else {
+    try {
+      $operation = Remove-RegistryKey -Path $Path -Recurse -Confirm:$false -ErrorAction Stop
+      $outcome = ConvertTo-RegistryOperationResult @fields -InputObject $operation -Detail 'Terminal context menu key' -ErrorAction Stop
+    }
+    catch {
+      $outcome = ConvertTo-RegistryOperationResult @fields -ErrorMessage $_.Exception.Message
+    }
+  }
+  $null = $Results.Add($outcome)
 }
 
 function Set-DirectCommandMenu {
