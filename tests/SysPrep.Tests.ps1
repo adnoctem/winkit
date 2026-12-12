@@ -16,45 +16,47 @@ Describe 'Default profile hive lifecycle' {
     function Write-FixtureLog {}
     function Write-OperationResultLog {}
     function Mount-DefaultUserHive {
-      $script:hiveEvents.Add('mount')
+      $hiveFixture.Events.Add('mount')
       return 'Registry::HKEY_USERS\DefaultUser'
     }
-    function Dismount-DefaultUserHive { $script:hiveEvents.Add('unmount') }
+    function Dismount-DefaultUserHive { $hiveFixture.Events.Add('unmount') }
     function Get-FixtureWriteResult {
       param($Path)
-      $script:hiveEvents.Add($Path)
-      if ($script:failHiveWrite) { throw 'Fixture write failure' }
+      $hiveFixture.Events.Add($Path)
+      if ($hiveFixture.FailWrite) { throw 'Fixture write failure' }
       return @{ Status = 'Updated' }
     }
     function ConvertTo-RegistrySettingResult {
-
-      $script:hiveEvents.Add('verify')
+      $hiveFixture.Events.Add('verify')
     }
   }
 
   BeforeEach {
-    $script:hiveEvents = New-Object 'System.Collections.Generic.List[string]'
-    $script:failHiveWrite = $false
+    $hiveFixture = @{
+      Events    = New-Object 'System.Collections.Generic.List[string]'
+      FailWrite = $false
+    }
+    $hiveFixture.Events.Count | Should -Be 0
   }
 
   It 'writes only to the default profile and verifies before unloading' {
     & $fixture -SysPrep
-    $script:hiveEvents[0] | Should -Be 'mount'
-    $script:hiveEvents[-2] | Should -Be 'verify'
-    $script:hiveEvents[-1] | Should -Be 'unmount'
-    foreach ($target in $script:hiveEvents[1..($script:hiveEvents.Count - 3)]) {
+    $hiveFixture.Events[0] | Should -Be 'mount'
+    $hiveFixture.Events[-2] | Should -Be 'verify'
+    $hiveFixture.Events[-1] | Should -Be 'unmount'
+    foreach ($target in $hiveFixture.Events[1..($hiveFixture.Events.Count - 3)]) {
       $target | Should -BeLike 'Registry::HKEY_USERS\DefaultUser\*'
     }
   }
 
   It 'releases an owned hive after a terminating write error' {
-    $script:failHiveWrite = $true
+    $hiveFixture.FailWrite = $true
     { & $fixture -SysPrep } | Should -Throw '*Fixture write failure*'
-    $script:hiveEvents[-1] | Should -Be 'unmount'
+    $hiveFixture.Events[-1] | Should -Be 'unmount'
   }
 
   It 'previews without mounting or changing the profile' {
     & $fixture -SysPrep -WhatIf
-    @($script:hiveEvents) | Should -Be @('verify')
+    @($hiveFixture.Events) | Should -Be @('verify')
   }
 }
