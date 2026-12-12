@@ -55,7 +55,7 @@
 
 [CmdletBinding()]
 param (
-  [Parameter(Position = 0)]
+  [Parameter(Position = 0, ValueFromRemainingArguments = $true)]
   [string[]]$Path = @(Split-Path -Path $PSScriptRoot -Parent),
 
   [string]$Settings = (Join-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -ChildPath 'PSScriptAnalyzerSettings.psd1'),
@@ -119,7 +119,22 @@ $files = foreach ($entry in $Path) {
     Get-Item -LiteralPath $resolvedPath
   }
   elseif (Test-Path -LiteralPath $resolvedPath -PathType Container) {
-    Get-ChildItem -LiteralPath $resolvedPath -Recurse -File
+    if (Test-FormatterExcludedPath -FilePath $resolvedPath) {
+      continue
+    }
+
+    foreach ($child in Get-ChildItem -LiteralPath $resolvedPath) {
+      if (Test-FormatterExcludedPath -FilePath $child.FullName) {
+        continue
+      }
+
+      if ($child.PSIsContainer) {
+        Get-ChildItem -LiteralPath $child.FullName -Recurse -File
+      }
+      else {
+        $child
+      }
+    }
   }
   else {
     Write-Error "Path not found: $entry"

@@ -50,24 +50,25 @@ repos:
     hooks:
       - id: prettier-format
         name: Prettier format
-        entry: bun x prettier --write "**/*.md" --prose-wrap=always --end-of-line=crlf --print-width=140
+        entry: bun x prettier --write --prose-wrap=always --end-of-line=crlf --print-width=140
         language: system
-        pass_filenames: false
+        files: '\.md$'
+        exclude: '^CHANGELOG\.md$'
 
       - id: powershell-format-check
         name: PowerShell format check
         entry: pwsh -NoProfile -ExecutionPolicy Bypass -File ./tools/format.ps1 -Check
         language: system
-        pass_filenames: false
+        files: '\.ps(m?1|d1)$'
 
       - id: powershell-format
         name: PowerShell format
         entry: pwsh -NoProfile -ExecutionPolicy Bypass -File ./tools/format.ps1
         language: system
-        pass_filenames: false
+        files: '\.ps(m?1|d1)$'
 
       - id: psscriptanalyzer
         name: PSScriptAnalyzer
         entry: pwsh -NoProfile -ExecutionPolicy Bypass -File ./tools/lint.ps1
         language: system
-        pass_filenames: false
+        files: '\.ps(m?1|d1)$'
