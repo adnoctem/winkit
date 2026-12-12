@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.event_name == 'workflow_dispatch' || github.event.client_payload.branch == 'main' || github.event.client_payload.branch == 'next'
     runs-on: windows-latest
     env:
       GITHUB_TOKEN: ${{ secrets.ANC_GITHUB_TOKEN }}
@@ -26,9 +27,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.client_payload.branch || github.ref }}
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Verify the tested revision
+        id: revision
+        env:
+          TESTED_SHA: ${{ github.event.client_payload.sha || github.sha }}
+        run: |
+          if ((git rev-parse HEAD) -eq $env:TESTED_SHA) {
+            'tested=true' >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Output 'The release branch has advanced since testing.'
+          }
+
       - name: Semantic Release
+        if: steps.revision.outputs.tested == 'true'
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
         id: semantic
         with:

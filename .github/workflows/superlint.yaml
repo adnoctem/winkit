@@ -61,6 +61,25 @@ jobs:
           sarif_file: results.sarif
           category: psscriptanalyzer
 
+  windows-tests:
+    name: Windows logic tests
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned dependencies
+        shell: pwsh
+        run: ./winkit.ps1 init
+
+      - name: Run Pester
+        shell: pwsh
+        run: ./winkit.ps1 test
+
   dispatch:
     runs-on: ubuntu-latest
     permissions:
@@ -71,19 +90,20 @@ jobs:
       pull-requests: write
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    needs: [lint, psscriptanalyzer]
+    needs: [lint, psscriptanalyzer, windows-tests]
     steps:
       - name: Dispatch a release workflow run
         # release only after every platform in the test matrix succeeded
         # ref: https://github.com/actions/runner/issues/1251
-        if: ${{ github.event_name == 'push' && always() && !contains(join(needs.*.result, ','), 'failure') }}
+        if: ${{ github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'next') }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: "${{ env.GITHUB_TOKEN }}"
           script: |
             const payload = {
               run_id: "${{ github.run_id }}",
-              sha: "${{ github.sha }}"
+              sha: context.sha,
+              branch: context.ref.replace(/^refs\/heads\//, "")
             }
 
             console.log("Sending event payload", JSON.stringify(payload, null, 2));
