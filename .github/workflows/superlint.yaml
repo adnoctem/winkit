@@ -72,9 +72,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install Active Directory cmdlets for script requirements
+        shell: powershell
+        run: |
+          $feature = Install-WindowsFeature -Name RSAT-AD-PowerShell -ErrorAction Stop
+          if (-not $feature.Success) { throw 'Installing the Active Directory cmdlets failed.' }
+          Import-Module ActiveDirectory -ErrorAction Stop
+
       - name: Install pinned dependencies
         shell: pwsh
-        run: ./winkit.ps1 init
+        run: |
+          # Both pwsh and the powershell.exe child-process tests search this directory.
+          $version = (Import-PowerShellDataFile ./requirements.psd1)['AdNoctem.Substrate.PowerShell']
+          $shared = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'
+          Save-PSResource -Name AdNoctem.Substrate.PowerShell -Version "[$version]" -Repository PSGallery -TrustRepository -Path $shared -ErrorAction Stop
+          ./winkit.ps1 init
 
       - name: Run Pester
         shell: pwsh
