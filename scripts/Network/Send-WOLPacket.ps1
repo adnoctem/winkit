@@ -34,6 +34,7 @@
   License: MIT
 #>
 
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
   [Parameter(Position = 0, Mandatory = $true)]
   [ValidatePattern('^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$|^[0-9A-Fa-f]{12}$')]
@@ -58,6 +59,7 @@ Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
 $Host.UI.RawUI.WindowTitle = 'winkit - Send-WOLPacket'
 
 if ($DryRun) {
+  $WhatIfPreference = $true
   Write-Log -Message "DRY RUN - no packets will be sent`n" -Color Yellow
 }
 
@@ -75,7 +77,7 @@ if ([string]::IsNullOrEmpty($BroadcastAddress)) {
 }
 
 # Build the magic packet
-Write-Log -Message "Building magic packet for MAC $MacAddress ..." -Color Yellow
+Write-Verbose "Building magic packet for MAC $MacAddress."
 
 $normalized = $MacAddress -replace '[^0-9A-Fa-f]', ''
 if ($normalized.Length -ne 12) {
@@ -88,25 +90,27 @@ $macBytes = $normalized -split '(..)' |
   ForEach-Object { [byte]("0x$_") }
 
 [byte[]]$packet = (@([byte]0xFF) * 6) + ($macBytes * 16)
-Write-Log -Message '  -> Magic packet assembled.' -Color Gray
 
-if ($DryRun) {
-  Write-Log -Message "[DRY RUN] Would broadcast to $BroadcastAddress on UDP port $Port" -Color Yellow
-  Write-Log -Message "`nDRY RUN COMPLETE - no packets were sent." -Color Yellow
+if (-not $PSCmdlet.ShouldProcess("${BroadcastAddress}:$Port", "Send Wake-on-LAN packet for $MacAddress")) {
   return
 }
 
 # Send
 Write-Log -Message "Broadcasting to $BroadcastAddress on UDP port $Port ..." -Color Yellow
+$client = $null
 try {
   $client = New-Object System.Net.Sockets.UdpClient
   $client.EnableBroadcast = $true
   $endpoint = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($BroadcastAddress), $Port)
   $client.Send($packet, $packet.Length, $endpoint) | Out-Null
-  $client.Close()
   Write-Log -Message "Magic packet sent - target should wake shortly." -Color Green
 }
 catch {
   Write-Log -Message "Failed to send magic packet: $_" -Color Red
   exit 1
+}
+finally {
+  if ($client) {
+    $client.Dispose()
+  }
 }
