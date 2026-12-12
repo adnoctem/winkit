@@ -4,7 +4,7 @@
   Smoke-tests a built winkit ZIP in an authenticated Windows guest session.
 .DESCRIPTION
   Checks the guest identity before copying files. Exercises the installed-layout
-  launcher, SysPrep preview and a disposable registry value in the guest.
+  launcher, SysPrep preview and apply, and a disposable registry value in the guest.
 .PARAMETER Session
   Open administrator session to the test guest.
 .PARAMETER ExpectedComputerName
@@ -44,7 +44,7 @@ $createStaging = {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   $principal = [Security.Principal.WindowsPrincipal]::new($identity)
   if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'The guest session needs an administrator token to exercise the installed launcher and SysPrep preview.'
+    throw 'The guest session needs an administrator token to exercise the installed launcher and SysPrep checks.'
   }
   $path = Join-Path $env:TEMP ("winkit-smoke-" + [guid]::NewGuid())
   (New-Item -Path $path -ItemType Directory -ErrorAction Stop).FullName
@@ -90,11 +90,54 @@ try {
         if ($first.Status -ne 'Created' -or $second.Status -ne 'Unchanged') {
           throw "Unexpected registry results: $($first.Status), $($second.Status)."
         }
+        if ($before) {
+          throw 'The guest already has a DefaultUser hive mounted. A disposable hive needs that mount point.'
+        }
+
+        # Give this child process its own default-profile path, backed by the test key.
+        $profileDirectory = Join-Path $Directory 'Users\Default'
+        $null = New-Item -ItemType Directory -Path $profileDirectory
+        $hivePath = Join-Path $profileDirectory 'NTUSER.DAT'
+        $nativeKey = $testKey.Replace('HKCU:\', 'HKCU\')
+        reg.exe save $nativeKey $hivePath | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+          throw 'Could not create the disposable profile hive.'
+        }
+
+        $systemDrive = $env:SystemDrive
+        try {
+          $env:SystemDrive = $Directory
+          $applied = @(& "$Directory\scripts\Interface\Configure-Appearance.ps1" -SysPrep -Confirm:$false -PassThru)
+          if ($applied.Count -ne $preview.Count -or @($applied | Where-Object Status -ne 'Completed').Count) {
+            throw 'Appearance settings did not verify while the disposable profile was mounted.'
+          }
+          if (Test-Path 'Registry::HKEY_USERS\DefaultUser') {
+            throw 'SysPrep left the disposable profile mounted after applying settings.'
+          }
+        }
+        finally {
+          $env:SystemDrive = $systemDrive
+        }
+
+        $verifyName = 'winkitSmoke' + [guid]::NewGuid().ToString('N')
+        $verifyPath = Mount-DefaultUserHive -MountName $verifyName -HivePath $hivePath -Confirm:$false
+        if (-not $verifyPath) {
+          throw 'Could not reopen the disposable profile for verification.'
+        }
+        try {
+          $themePath = Join-Path $verifyPath 'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+          if ((Get-ItemPropertyValue -LiteralPath $themePath -Name AppsUseLightTheme) -ne 0) {
+            throw 'The expected theme setting was missing from the saved profile.'
+          }
+        }
+        finally {
+          Dismount-DefaultUserHive -MountName $verifyName -Confirm:$false
+        }
         [pscustomobject]@{
           Guest     = $env:COMPUTERNAME
           Substrate = [string]$module.Version
           Launcher  = 'Passed'
-          SysPrep   = 'Preview passed'
+          SysPrep   = 'Preview, apply, unload and persisted setting passed'
           Registry  = 'Repeated write passed'
         } | ConvertTo-Json -Compress
       }
