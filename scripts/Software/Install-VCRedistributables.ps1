@@ -152,27 +152,26 @@ if (-not $downloadUrl) {
   exit 1
 }
 
-if ($DryRun) {
-  Write-Log -Message "[DRY RUN] Would install VC++ $Version ($arch)." -Color Yellow
-  Add-OperationResult -Results $_results -Target "VCRedist-$Version-$arch" -Source 'VCRedist' -Action 'Install' -Status 'Skipped' -Detail 'DryRun'
+if (-not $PSCmdlet.ShouldProcess("VC++ $Version ($arch)", 'Download, verify and install')) {
+  Add-OperationResult -Results $_results -Target "VCRedist-$Version-$arch" -Source 'VCRedist' -Action 'Install' -Status 'Skipped' -Detail 'Not approved'
   if ($PassThru -or $DryRun) { $_results }
   exit 0
 }
 
 $work = Join-Path $env:TEMP "vcredist-install-$(New-Guid)"
-$null = New-Item -Path $work -ItemType Directory -Force -ErrorAction SilentlyContinue
 try {
+  $null = New-Item -Path $work -ItemType Directory -ErrorAction Stop
   $installer = Join-Path $work "vcredist_$arch.exe"
   Write-Log -Message "Downloading VC++ $Version ($arch)..." -Color Gray
-  Invoke-WebRequest -Uri $downloadUrl -OutFile $installer
-
-  if (-not $PSCmdlet.ShouldProcess("VC++ $Version ($arch)", 'Install silently')) {
-    Add-OperationResult -Results $_results -Target "VCRedist-$Version-$arch" -Source 'VCRedist' -Action 'Install' -Status 'Skipped' -Detail 'WhatIf'
-    return
+  Invoke-WebRequest -Uri $downloadUrl -OutFile $installer -UseBasicParsing -ErrorAction Stop
+  $signature = Get-AuthenticodeSignature -LiteralPath $installer -ErrorAction Stop
+  if ($signature.Status -ne 'Valid' -or
+    $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+    throw 'The downloaded file requires a valid Microsoft Corporation signature.'
   }
 
   Write-Log -Message "Installing VC++ $Version ($arch)..." -Color Yellow
-  $proc = Start-Process -FilePath $installer -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+  $proc = Start-Process -FilePath $installer -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru -ErrorAction Stop
 
   if ($proc.ExitCode -notin @(0, 3010)) {
     Write-Log -Message "  -> VC++ installation failed with exit code $($proc.ExitCode)." -Color Red

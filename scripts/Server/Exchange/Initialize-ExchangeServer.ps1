@@ -779,7 +779,7 @@ function Invoke-PrereqInstaller {
     $null = New-Item -Path $directory -ItemType Directory -Force
   }
 
-  $remoteDirectory = 'C:\Windows\Temp\winkit-exchange-prereqs'
+  $remoteDirectory = "C:\Windows\Temp\winkit-exchange-prereqs-$(New-Guid)"
   try {
     $null = Invoke-Command -Session $Session -ArgumentList $remoteDirectory -ScriptBlock $directorySetupScript -ErrorAction Stop
   }
@@ -801,9 +801,14 @@ function Invoke-PrereqInstaller {
 
       try {
         Invoke-WebRequest -Uri $url -OutFile $localFile -UseBasicParsing -ErrorAction Stop
+        $signature = Get-AuthenticodeSignature -LiteralPath $localFile -ErrorAction Stop
+        if ($signature.Status -ne 'Valid' -or
+          $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+          throw 'The downloaded file requires a valid Microsoft Corporation signature.'
+        }
       }
       catch {
-        Add-OperationResult -Results $Diagnostics -Target $name -Source 'ExchangePrereq' -Action 'Install' -Status 'Failed' -Detail "Download failed: $(Get-RedactedError $_)"
+        Add-OperationResult -Results $Diagnostics -Target $name -Source 'ExchangePrereq' -Action 'Install' -Status 'Failed' -Detail "Download or signature verification failed: $(Get-RedactedError $_)"
         $overallSuccess = $false
         break
       }
