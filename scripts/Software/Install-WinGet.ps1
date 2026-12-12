@@ -170,7 +170,6 @@ if ($DryRun) {
 }
 
 $_results = New-Object System.Collections.ArrayList
-$ProgressPreference = 'SilentlyContinue'
 
 $RunAsSystem = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -eq 'S-1-5-18')
 
@@ -645,21 +644,22 @@ if (-not $msix -or -not $license) {
   exit 1
 }
 
+$installProgress = New-OperationProgress -Activity 'Install WinGet' -Id 22
 $work = Join-Path $env:TEMP "winget-install-$(New-Guid)"
 $null = New-Item -Path $work -ItemType Directory -Force -ErrorAction SilentlyContinue
 try {
   $msixFile = Join-Path $work 'winget.msixbundle'
   $licenseFile = Join-Path $work 'license.xml'
 
-  Write-Log -Message "Downloading App Installer bundle ($($release.tag_name))..." -Color Gray
+  Write-OperationProgress -Context $installProgress -Status "Downloading App Installer bundle ($($release.tag_name))..." -Force
   Invoke-WebRequest -Uri $msix.browser_download_url -OutFile $msixFile
 
-  Write-Log -Message 'Downloading license...' -Color Gray
+  Write-OperationProgress -Context $installProgress -Status 'Downloading license...' -Force
   Invoke-WebRequest -Uri $license.browser_download_url -OutFile $licenseFile
 
   $depPackages = @()
   if ($depsZip) {
-    Write-Log -Message 'Downloading dependency bundle...' -Color Gray
+    Write-OperationProgress -Context $installProgress -Status 'Downloading dependency bundle...' -Force
     $depsZipFile = Join-Path $work 'deps.zip'
     Invoke-WebRequest -Uri $depsZip.browser_download_url -OutFile $depsZipFile
     $depsExtract = Join-Path $work 'deps'
@@ -723,7 +723,7 @@ try {
             continue
           }
         }
-        Write-Log -Message "Provisioning dependency: $(Split-Path $dep -Leaf)" -Color Gray
+        Write-OperationProgress -Context $installProgress -Status "Provisioning dependency: $(Split-Path $dep -Leaf)" -Force
         if ($RunAsSystem) {
           $null = Add-ProvisionedAppxPackage -Online -SkipLicense -PackagePath $dep -ErrorAction Stop
         }
@@ -731,7 +731,7 @@ try {
           $null = dism.exe /Online /Add-ProvisionedAppxPackage /PackagePath:"$dep" /SkipLicense 2>&1
         }
       }
-      Write-Log -Message 'Provisioning App Installer...' -Color Gray
+      Write-OperationProgress -Context $installProgress -Status 'Provisioning App Installer...' -Force
       $null = dism.exe /Online /Add-ProvisionedAppxPackage /PackagePath:"$msixFile" /LicensePath:"$licenseFile" 2>&1
 
       if (-not $RunAsSystem) {
@@ -774,6 +774,7 @@ catch {
   }
 }
 finally {
+  Write-OperationProgress -Context $installProgress -Completed
   Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
