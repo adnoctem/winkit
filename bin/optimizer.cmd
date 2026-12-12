@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 title winkit - Machine Optimizer
 
@@ -21,14 +21,29 @@ if /i "%PROFILE_NAME%"=="/help"   call :usage && exit /b 0
 if /i "%PROFILE_NAME%"=="/h"      call :usage && exit /b 0
 if /i "%PROFILE_NAME%"=="/?"      call :usage && exit /b 0
 
-rem === Profile resolution ===
-set "SKIP_FIRST=0"
-if "%PROFILE_NAME%"==""                  set "PROFILE_NAME=Desktop"
-if /i "%PROFILE_NAME%"=="Desktop"        set "PROFILE_NAME=Desktop" & set "SKIP_FIRST=1"
-if /i "%PROFILE_NAME%"=="Server"         set "PROFILE_NAME=Server"  & set "SKIP_FIRST=1"
-if /i "%PROFILE_NAME%"=="DC"             set "PROFILE_NAME=DC"      & set "SKIP_FIRST=1"
-if /i "%PROFILE_NAME%"=="Minimal"        set "PROFILE_NAME=Minimal" & set "SKIP_FIRST=1"
-if "%PROFILE_NAME:~0,1%"=="-"            set "PROFILE_NAME=Desktop"
+rem Keep caller arguments in the original batch scope, including quoted paths.
+set "PROFILE_NAME=Desktop"
+set "PROFILE_ARG=-Profile Desktop"
+if /i "%~1"=="Desktop" (
+    set "PROFILE_NAME=Desktop"
+    set "PROFILE_ARG=-Profile"
+)
+if /i "%~1"=="Server" (
+    set "PROFILE_NAME=Server"
+    set "PROFILE_ARG=-Profile"
+)
+if /i "%~1"=="DC" (
+    set "PROFILE_NAME=DC"
+    set "PROFILE_ARG=-Profile"
+)
+if /i "%~1"=="Minimal" (
+    set "PROFILE_NAME=Minimal"
+    set "PROFILE_ARG=-Profile"
+)
+if /i "%~1"=="-Profile" (
+    set "PROFILE_NAME=selected"
+    set "PROFILE_ARG="
+)
 
 rem Prefer PowerShell 7+ (pwsh) when present, fall back to Windows PowerShell.
 set "PS_EXE=pwsh"
@@ -40,9 +55,7 @@ call :show_banner
 call :check_admin       || goto :fail
 call :confirm           || goto :fail
 call :check_script      || goto :fail
-call :run_optimizer     || goto :fail
-
-exit /b %RC%
+goto :run_optimizer
 
 rem === Functions ===
 
@@ -132,21 +145,14 @@ echo [INFO] Launching %PROFILE_NAME% optimization via %PS_EXE%
 rem -NoProfile keeps the run deterministic (ignores user $PROFILE customisations).
 rem -ExecutionPolicy Bypass avoids policy blocking an unsigned dev checkout;
 rem CHANGE-NOTE: drop -ExecutionPolicy once scripts are signed and AllSigned is in use.
-if "%SKIP_FIRST%"=="1" (
-    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -Profile %PROFILE_NAME% %2 %3 %4 %5 %6 %7 %8 %9 >> "%LOG%" 2>&1
-) else (
-    "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" -Profile %PROFILE_NAME% %* >> "%LOG%" 2>&1
-)
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" %PROFILE_ARG% %* >> "%LOG%" 2>&1
 set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" (
     call :fail
-) else (
-    call :success
+    exit /b %RC%
 )
-
-if errorlevel 1 exit /b 1
-exit /b 0
+goto :success
 
 :success
 echo [INFO] %PROFILE_NAME% optimization completed successfully

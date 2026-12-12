@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 title winkit - Bootstrap Installer
 
@@ -30,9 +30,7 @@ call :show_banner
 call :check_admin       || goto :fail
 call :confirm           || goto :fail
 call :check_script      || goto :fail
-call :run_bootstrap     || goto :fail
-
-exit /b %RC%
+goto :run_bootstrap
 
 rem === Functions ===
 
@@ -127,12 +125,9 @@ set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" (
     call :fail
-) else (
-    call :success
+    exit /b %RC%
 )
-
-if errorlevel 1 exit /b 1
-exit /b 0
+goto :success
 
 :success
 echo [INFO] Bootstrap completed successfully

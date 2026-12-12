@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 title winkit - Server Optimizer
 
@@ -13,7 +13,6 @@ rem ############################################################################
 rem === Configuration ===
 set "PS_SCRIPT=%~dp0..\scripts\Invoke-Optimizer.ps1"
 set "PROFILE_NAME=Server"
-set "SKIP_FIRST=0"
 
 rem === Help gate ===
 if /i "%~1"=="help"    call :usage && exit /b 0
@@ -32,9 +31,7 @@ call :show_banner
 call :check_admin       || goto :fail
 call :confirm           || goto :fail
 call :check_script      || goto :fail
-call :run_optimizer     || goto :fail
-
-exit /b %RC%
+goto :run_optimizer
 
 rem === Functions ===
 
@@ -126,12 +123,9 @@ set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" (
     call :fail
-) else (
-    call :success
+    exit /b %RC%
 )
-
-if errorlevel 1 exit /b 1
-exit /b 0
+goto :success
 
 :success
 echo [INFO] %PROFILE_NAME% optimization completed successfully
