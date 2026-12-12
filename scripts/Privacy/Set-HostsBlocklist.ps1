@@ -252,7 +252,28 @@ if (-not (Test-Path -LiteralPath $_hostsFile -PathType Leaf)) {
 $_currentContent = Get-Content -LiteralPath $_hostsFile -Raw -Encoding Ascii -ErrorAction Stop
 $_lines = $_currentContent -split '\r?\n'
 
-$hasMarker = ($_lines | Where-Object { $_ -eq $_markerStart }).Count -gt 0
+$startIdx = [array]::IndexOf($_lines, $_markerStart)
+$endIdx = [array]::IndexOf($_lines, $_markerEnd)
+$hasMarker = $startIdx -ge 0
+if ($hasMarker -or $endIdx -ge 0) {
+  if ($startIdx -lt 0 -or $endIdx -le $startIdx -or
+    $startIdx -ne [array]::LastIndexOf($_lines, $_markerStart) -or
+    $endIdx -ne [array]::LastIndexOf($_lines, $_markerEnd)) {
+    $detail = 'The winkit markers are incomplete, duplicated or out of order. Correct the markers before retrying.'
+    Write-Log -Message $detail -Color Red
+    Add-OperationResult -Results $_results -Target $_hostsFile -Source 'HostsFile' -Action 'Read' -Status 'Failed' -Detail $detail
+    if ($PassThru -or $DryRun) {
+      $_results
+    }
+    exit 1
+  }
+
+  $_lines = @(for ($i = 0; $i -lt $_lines.Count; $i++) {
+      if ($i -lt $startIdx -or $i -gt $endIdx) {
+        $_lines[$i]
+      }
+    })
+}
 
 # ---- Undo --------------------------------------------------------------------
 if ($Undo) {
@@ -272,24 +293,15 @@ if ($Undo) {
     exit 0
   }
 
-  $startIdx = -1
-  $endIdx = -1
-  for ($i = 0; $i -lt $_lines.Count; $i++) {
-    if ($_lines[$i] -eq $_markerStart) { $startIdx = $i }
-    if ($_lines[$i] -eq $_markerEnd) { $endIdx = $i; break }
+  if (-not $PSCmdlet.ShouldProcess($_hostsFile, 'Remove winkit-managed entries')) {
+    Add-OperationResult -Results $_results -Target $_hostsFile -Source 'HostsFile' -Action 'Remove' -Status 'Skipped' -Detail 'Not approved'
+    if ($PassThru) {
+      $_results
+    }
+    return
   }
 
-  if ($startIdx -ge 0 -and $endIdx -gt $startIdx) {
-    $_newLines = $_lines[0..($startIdx - 1)] + $_lines[($endIdx + 1)..($_lines.Count - 1)]
-  }
-  elseif ($startIdx -ge 0) {
-    $_newLines = $_lines[0..($startIdx - 1)]
-  }
-  else {
-    $_newLines = $_lines
-  }
-
-  $_newContent = ($_newLines -join "`r`n").TrimEnd("`r`n")
+  $_newContent = ($_lines -join "`r`n").TrimEnd("`r`n")
   if (-not $_newContent) {
     if (Test-Path -LiteralPath $_backupFile) {
       Write-Log -Message '  -> Restoring hosts file from backup.' -Color Green
@@ -326,7 +338,7 @@ if ($Undo) {
   }
   else {
     $_newContent += "`r`n"
-    Set-Content -LiteralPath $_hostsFile -Value $_newContent -Encoding Ascii -ErrorAction Stop
+    Set-Content -LiteralPath $_hostsFile -Value $_newContent -NoNewline -Encoding Ascii -ErrorAction Stop
   }
 
   Write-Log -Message '  -> Winkit blocklist removed.' -Color Green
@@ -338,41 +350,14 @@ if ($Undo) {
 }
 
 # ---- Apply -------------------------------------------------------------------
-if (-not (Test-Path -LiteralPath $_backupFile)) {
-  Write-Log -Message 'Backing up original hosts file.' -Color Yellow
-  if ($DryRun) {
-    Write-Log -Message "[DRY RUN] Would create backup: $_backupFile" -Color Yellow
-  }
-  else {
-    Copy-Item -LiteralPath $_hostsFile -Destination $_backupFile -Force -ErrorAction Stop
-    Write-Log -Message "  -> Backup created: $_backupFile" -Color Green
-    Add-OperationResult -Results $_results -Target $_backupFile -Source 'HostsFile' -Action 'Backup' -Status 'Completed' -Detail 'Original hosts file backed up.'
-  }
-}
-
-if ($hasMarker) {
-  Write-Log -Message 'Winkit blocklist already present - replacing entries.' -Color Yellow
-
-  $startIdx = -1
-  $endIdx = -1
-  for ($i = 0; $i -lt $_lines.Count; $i++) {
-    if ($_lines[$i] -eq $_markerStart) { $startIdx = $i }
-    if ($_lines[$i] -eq $_markerEnd) { $endIdx = $i; break }
-  }
-
-  if ($startIdx -ge 0 -and $endIdx -gt $startIdx) {
-    $_lines = $_lines[0..($startIdx - 1)] + $_lines[($endIdx + 1)..($_lines.Count - 1)]
-  }
-}
-
-$_blockLines = @("", $_markerStart)
+$_blockLines = @($_markerStart)
 foreach ($entry in $_blocklist) {
   $_blockLines += "# $($entry.Category): $($entry.Host)"
   $_blockLines += "0.0.0.0 $($entry.Host)"
 }
 $_blockLines += $_markerEnd
 
-$_targetContent = foreach ($_line in $_lines + $_blockLines) { $_line }
+$_targetContent = @($_lines) + $_blockLines
 $_targetContent = ($_targetContent -join "`r`n").TrimEnd("`r`n") + "`r`n"
 
 if ($DryRun) {
@@ -388,9 +373,16 @@ if (-not $PSCmdlet.ShouldProcess($_hostsFile, "Apply $($_blocklist.Count) hosts-
   exit 0
 }
 
+if (-not (Test-Path -LiteralPath $_backupFile)) {
+  Write-Log -Message 'Backing up original hosts file.' -Color Yellow
+  Copy-Item -LiteralPath $_hostsFile -Destination $_backupFile -Force -ErrorAction Stop
+  Write-Log -Message "  -> Backup created: $_backupFile" -Color Green
+  Add-OperationResult -Results $_results -Target $_backupFile -Source 'HostsFile' -Action 'Backup' -Status 'Completed' -Detail 'Original hosts file backed up.'
+}
+
 Write-Log -Message "Writing $($_blocklist.Count) block entries to hosts file." -Color Yellow
 try {
-  Set-Content -LiteralPath $_hostsFile -Value $_targetContent -Encoding Ascii -ErrorAction Stop
+  Set-Content -LiteralPath $_hostsFile -Value $_targetContent -NoNewline -Encoding Ascii -ErrorAction Stop
   Write-Log -Message '  -> Hosts blocklist applied.' -Color Green
   Add-OperationResult -Results $_results -Target $_hostsFile -Source 'HostsFile' -Action 'Set' -Status 'Completed' -Detail "$($_blocklist.Count) hosts blocked."
 }
