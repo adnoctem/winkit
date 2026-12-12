@@ -179,7 +179,7 @@ table listing the rule name, severity, file, line, and message.
 
 ### Building Distribution Archives
 
-Create clean deployment archives containing only the `lib/` and `scripts/` directories with their relative layout preserved:
+Build the deployment archives with the scripts, launchers, resources, installer, dependency manifest and license:
 
 ```pwsh
 .\winkit.ps1 build
@@ -454,15 +454,8 @@ parameter breaks callers and scheduled tasks, so align them only as part of a de
 
 ### Versioning
 
-The `winkit` PowerShell module declared in [`lib/winkit.psd1`](../lib/winkit.psd1) follows [SemVer](https://semver.org/).
+Winkit releases follow [SemVer](https://semver.org/). Semantic-release selects the version from conventional commits. Use `fix` for a patch,
+`feat` for a minor release, and a breaking-change footer with migration instructions for an incompatible change.
 
-Any change to the library code (`lib/`), the module manifest, or a change that alters the public API surface of the module requires a
-version bump in the manifest. Documentation-only changes to library files do not require a bump.
-
-Breaking (backwards incompatible) changes to the library must:
-
-1. Bump the MAJOR version in the module manifest
-2. Describe the breaking change and migration instructions in the commit message footer
-3. Update the module release notes if they exist
-
-New features and non-breaking enhancements bump the MINOR version. Bugfixes and documentation bumps increment the PATCH version.
+Shared module code ships from the Substrate repository. When adopting a release, update the exact pin in `requirements.psd1`, the script
+requirements and imports, and their test fixtures together.
