@@ -300,38 +300,47 @@ if ($PSBoundParameters.ContainsKey('Config')) {
 $targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
 $anyChanges = $false
 
-foreach ($entry in $gameDvrSettings) {
-  $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-  $displayName = if ($entry.Name -eq '') { '(default)' } else { $entry.Name }
+$settingProgress = New-OperationProgress -Activity 'GameDVR settings' -Id 21
+$settingIndex = 0
+try {
+  foreach ($entry in $gameDvrSettings) {
+    $settingIndex++
+    Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $gameDvrSettings.Count -Status "$settingIndex / $($gameDvrSettings.Count) | $($entry.Name)"
+    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+    $displayName = if ($entry.Name -eq '') { '(default)' } else { $entry.Name }
 
-  if ($Undo -and $null -eq $entry.Default) {
-    Write-Log -Message "$targetLabel Game DVR setting: Remove '$displayName' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would remove $($entry.Path)\$displayName" -Color Gray
-      continue
+    if ($Undo -and $null -eq $entry.Default) {
+      Write-Verbose "$targetLabel Game DVR setting: Remove '$displayName' - $($entry.Description)"
+      if ($DryRun) {
+        Write-Log -Message "  -> Would remove $($entry.Path)\$displayName" -Color Gray
+        continue
+      }
+
+      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+    }
+    else {
+      Write-Verbose "$targetLabel Game DVR setting: $displayName = '$targetValue' - $($entry.Description)"
+      if ($DryRun) {
+        Write-Log -Message "  -> Would set $($entry.Path)\$displayName = '$targetValue' ($($entry.Type))" -Color Gray
+        continue
+      }
+
+      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
     }
 
-    $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
-  }
-  else {
-    Write-Log -Message "$targetLabel Game DVR setting: $displayName = '$targetValue' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would set $($entry.Path)\$displayName = '$targetValue' ($($entry.Type))" -Color Gray
-      continue
+    if ($result) {
+      Write-Verbose "$($entry.Name): $($result.Status)"
+      if ($result.Status -in @('Created', 'Updated', 'Removed')) {
+        $anyChanges = $true
+      }
     }
-
-    $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-  }
-
-  if ($result) {
-    Write-Log -Message "  -> $($result.Status)" -Color Gray
-    if ($result.Status -in @('Created', 'Updated', 'Removed')) {
-      $anyChanges = $true
+    else {
+      Write-Log -Message "  -> FAILED - could not process '$displayName'" -Color Red
     }
   }
-  else {
-    Write-Log -Message "  -> FAILED - could not process '$displayName'" -Color Red
-  }
+}
+finally {
+  Write-OperationProgress -Context $settingProgress -Completed
 }
 
 if ($DryRun) {

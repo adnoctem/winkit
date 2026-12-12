@@ -10,10 +10,13 @@ Describe 'Default profile hive lifecycle' {
     $source = $source -replace '(?im)^#Requires -Modules .+$', ''
     $source = $source -replace '(?im)^Import-Module AdNoctem.Substrate.PowerShell .+$', ''
     $source = $source.Replace('Write-Log', 'Write-FixtureLog').Replace('Set-RegistryValue', 'Get-FixtureWriteResult')
+    $source = $source.Replace('New-OperationProgress', 'Get-FixtureProgress')
     Set-Content -LiteralPath $fixture -Value $source -Encoding UTF8
 
     function Test-Elevation { $true }
     function Write-FixtureLog {}
+    function Get-FixtureProgress {}
+    function Write-OperationProgress {}
     function Write-OperationResultLog {}
     function Mount-DefaultUserHive {
       $hiveFixture.Events.Add('mount')

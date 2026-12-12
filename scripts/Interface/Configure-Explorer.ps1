@@ -888,28 +888,37 @@ try {
   $anyChanges = $false
 
   # Apply registry values
-  foreach ($entry in $_eligibleSettings) {
-    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+  $settingProgress = New-OperationProgress -Activity 'Explorer settings' -Id 21
+  $settingIndex = 0
+  try {
+    foreach ($entry in $_eligibleSettings) {
+      $settingIndex++
+      Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $_eligibleSettings.Count -Status "$settingIndex / $($_eligibleSettings.Count) | $($entry.Name)"
+      $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
 
-    if ($Undo -and $null -eq $entry.Default) {
-      # Default is absence of the value - remove it
-      Write-Log -Message "$targetLabel Explorer setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
-      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
-    }
-    else {
-      Write-Log -Message "$targetLabel Explorer setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-    }
+      if ($Undo -and $null -eq $entry.Default) {
+        # Default is absence of the value - remove it
+        Write-Verbose "$targetLabel Explorer setting: Remove '$($entry.Name)' - $($entry.Description)"
+        $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+      }
+      else {
+        Write-Verbose "$targetLabel Explorer setting: $($entry.Name) = '$targetValue' - $($entry.Description)"
+        $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
+      }
 
-    if ($result) {
-      Write-Log -Message "  -> $($result.Status)" -Color Gray
-      if ($result.Status -in @('Created', 'Updated', 'Removed')) {
-        $anyChanges = $true
+      if ($result) {
+        Write-Verbose "$($entry.Name): $($result.Status)"
+        if ($result.Status -in @('Created', 'Updated', 'Removed')) {
+          $anyChanges = $true
+        }
+      }
+      else {
+        Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
       }
     }
-    else {
-      Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
-    }
+  }
+  finally {
+    Write-OperationProgress -Context $settingProgress -Completed
   }
 
   # Instant apply - restart Explorer
