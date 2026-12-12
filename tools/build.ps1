@@ -105,13 +105,15 @@ if (-not (Test-Path -LiteralPath $outputPath -PathType Container)) {
   New-Item -Path $outputPath -ItemType Directory -Force | Out-Null
 }
 
+$_archives = @()
 if ($Format -eq 'Both' -or $Format -eq 'Zip') {
   if ($PSCmdlet.ShouldProcess($zipPath, 'Create ZIP archive')) {
     Clear-BuildPath -Path $zipPath
     # Compress-Archive accepts multiple -Path roots and preserves each top-level
     # directory name, so 'dist' and 'scripts' land in the archive exactly as they
     # are on disk — no staging copy needed.
-    Compress-Archive -Path $sourcePaths -DestinationPath $zipPath -Force
+    Compress-Archive -Path $sourcePaths -DestinationPath $zipPath -Force -ErrorAction Stop
+    $_archives += $zipPath
     Write-Output "Built: $zipPath"
   }
 }
@@ -131,16 +133,13 @@ if ($Format -eq 'Both' -or $Format -eq 'TarGz') {
     if ($LASTEXITCODE -ne 0) {
       throw "tar exited with code $LASTEXITCODE while creating $tarGzPath."
     }
+    $_archives += $tarGzPath
     Write-Output "Built: $tarGzPath"
   }
 }
 
 # Write SHA-256 checksums for every archive produced in this run.
 if ($PSCmdlet.ShouldProcess($checksumPath, 'Write SHA-256 checksums')) {
-  $_archives = @()
-  if (Test-Path -LiteralPath $zipPath -PathType Leaf) { $_archives += $zipPath }
-  if (Test-Path -LiteralPath $tarGzPath -PathType Leaf) { $_archives += $tarGzPath }
-
   if ($_archives.Count -gt 0) {
     $_lines = foreach ($_archive in $_archives) {
       $_hash = (Get-FileHash -LiteralPath $_archive -Algorithm SHA256).Hash
