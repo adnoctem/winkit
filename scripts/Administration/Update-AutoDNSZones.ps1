@@ -74,7 +74,6 @@
   https://github.com/adnoctem/winkit
 #>
 
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Carriage-return progress lines require Write-Host for in-place console updates.')]
 [CmdletBinding(SupportsShouldProcess = $true)]
 param (
   [Parameter(Mandatory = $false, HelpMessage = 'PSCredential for HTTP Basic authentication against the AutoDNS API.')]
@@ -108,6 +107,10 @@ param (
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.0 -Force
 
 # -----------------------------------------------------------------------------
+
+if ($DryRun) {
+  $WhatIfPreference = $true
+}
 
 $baseUrl = 'https://api.autodns.com/v1'
 $highTtlThreshold = 1800
@@ -305,7 +308,7 @@ function Compare-ZoneState {
   }
 
   $currentWww = if ($Current.PSObject.Properties.Name -contains 'wwwInclude') { [bool]$Current.wwwInclude } else { $null }
-  $desiredWww = if ($Desired.PSObject.Properties.Name -contains 'wwwInclude') { $Desired.wwwInclude } else { $null }
+  $desiredWww = if ($Desired.ContainsKey('wwwInclude')) { $Desired.wwwInclude } else { $null }
   if ($null -ne $desiredWww -and $currentWww -ne $desiredWww) {
     $changes += @{
       Field   = 'wwwInclude'
@@ -315,7 +318,7 @@ function Compare-ZoneState {
   }
 
   $currentDnssec = if ($Current.PSObject.Properties.Name -contains 'dnssec') { [bool]$Current.dnssec } else { $null }
-  $desiredDnssec = if ($Desired.PSObject.Properties.Name -contains 'dnssec') { $Desired.dnssec } else { $null }
+  $desiredDnssec = if ($Desired.ContainsKey('dnssec')) { $Desired.dnssec } else { $null }
   if ($null -ne $desiredDnssec -and $currentDnssec -ne $desiredDnssec) {
     $changes += @{
       Field   = 'zone dnssec'
@@ -650,7 +653,6 @@ if ($ExportState) {
     $_expIndex++
     $_expPct = if ($_expTotal -gt 0) { [int](($_expIndex / $_expTotal) * 100) } else { 100 }
     Write-Progress -Activity 'Exporting current state' -Status "$origin ($_expIndex/$_expTotal)" -PercentComplete $_expPct
-    Write-Host ("`rExporting ({0}/{1}): {2,-40}" -f $_expIndex, $_expTotal, $origin) -NoNewline -ForegroundColor Cyan
 
     # Fetch domain info
     try {
@@ -704,7 +706,6 @@ if ($ExportState) {
   }
 
   Write-Progress -Activity 'Exporting current state' -Completed
-  Write-Host ("`rFetched {0} domain(s).{1}" -f $_expTotal, (' ' * 40)) -ForegroundColor Cyan
 
   if ($exported.Count -eq 0) {
     Write-Log -Message 'No entries were exported.' -Color Yellow
@@ -751,13 +752,13 @@ Write-Log -Message "Loaded $($configEntries.Count) configuration entry(ies) from
 Write-Log -Message "Connecting to AutoDNS at $baseUrl (context $Context) ..." -Color Cyan
 
 # ---- DryRun preamble --------------------------------------------------------
-if ($DryRun) {
-  $WhatIfPreference = $true
+if ($WhatIfPreference) {
   Write-Log -Message "DRY RUN - no changes will be applied`n" -Color Yellow
 }
 
 # ---- Phase 1: Collect all changes across entries ----------------------------
 $changePlan = @()
+$results = @()
 $_total = $configEntries.Count
 $_index = 0
 
@@ -771,7 +772,6 @@ foreach ($entry in $configEntries) {
 
   $_pct = if ($_total -gt 0) { [int](($_index / $_total) * 100) } else { 100 }
   Write-Progress -Activity 'Inspecting domains' -Status "$origin ($_index/$_total)" -PercentComplete $_pct
-  Write-Host ("`rInspecting ({0}/{1}): {2,-40}" -f $_index, $_total, $origin) -NoNewline -ForegroundColor Cyan
 
   $hasDomainBlock = $entry.PSObject.Properties.Name -contains 'domain'
   $hasZoneFields = ($entry.PSObject.Properties.Name -contains 'main') -or ($entry.PSObject.Properties.Name -contains 'records') -or ($entry.PSObject.Properties.Name -contains 'wwwInclude') -or ($entry.PSObject.Properties.Name -contains 'dnssec') -or ($entry.PSObject.Properties.Name -contains 'resourceRecords')
@@ -787,6 +787,12 @@ foreach ($entry in $configEntries) {
   }
   catch {
     Write-Log -Message "`n  -> Failed to fetch domain '$origin': $_" -Color Red
+    $results += [PSCustomObject]@{
+      Origin  = $origin
+      Status  = 'Failed'
+      Changes = ''
+      Error   = $_.Exception.Message
+    }
     continue
   }
 
@@ -797,8 +803,14 @@ foreach ($entry in $configEntries) {
       $currentZone = Get-AutoDNSZone -Origin $origin
     }
     catch {
-      Write-Log -Message "`n  -> Zone not found for '$origin'. Zone fields will be skipped." -Color Yellow
-      $hasZoneFields = $false
+      Write-Log -Message "Failed to inspect zone '$origin': $_" -Color Red
+      $results += [PSCustomObject]@{
+        Origin  = $origin
+        Status  = 'Failed'
+        Changes = ''
+        Error   = $_.Exception.Message
+      }
+      continue
     }
   }
 
@@ -864,10 +876,9 @@ foreach ($entry in $configEntries) {
 }
 
 Write-Progress -Activity 'Inspecting domains' -Completed
-Write-Host ("`rInspected {0} domain(s).{1}" -f $_total, (' ' * 40)) -ForegroundColor Cyan
 
 # ---- Phase 2: Display summary table -----------------------------------------
-if ($changePlan.Count -eq 0) {
+if ($changePlan.Count -eq 0 -and $results.Count -eq 0) {
   Write-Log -Message "`nAll entries are already at the desired state. Nothing to do." -Color Green
   if ($PassThru) { @() }
   exit 0
@@ -898,13 +909,12 @@ Write-Log -Message "====================================`n" -Color Cyan
 # ---- Determine entries to skip (prompts) ------------------------------------
 $confirmedPlans = @()
 
-if ($DryRun) {
+if ($WhatIfPreference) {
   $confirmedPlans = $changePlan
 }
 else {
   foreach ($plan in $changePlan) {
     Write-Verbose "Processing entry: $($plan.Origin)"
-    $skip = $false
 
     # TTL warning prompt (zone-level)
     if ($plan.HighTtlRecords.Count -gt 0) {
@@ -915,12 +925,12 @@ else {
       Write-Log -Message '    Outstanding DNS propagation may cause stale values to persist.' -Color Red
       if (-not (Confirm-DestructiveOperation -Message "  Continue with '$($plan.Origin)' despite high TTLs?")) {
         Write-Log -Message "  -> Skipped '$($plan.Origin)' (user cancelled)." -Color Yellow
-        $skip = $true
+        continue
       }
     }
 
     # Nameserver change warning
-    if (-not $skip -and $plan.DomainChanges.Count -gt 0) {
+    if ($plan.DomainChanges.Count -gt 0) {
       $hasNsChange = ($plan.DomainChanges | Where-Object { $_.Field -eq 'nameServers' }).Count -gt 0
       if ($hasNsChange) {
         Write-Log -Message '  WARNING: Changing nameservers will delegate DNS authority to new providers.' -Color Red
@@ -932,7 +942,7 @@ else {
     }
 
     # Records replacement prompt
-    if (-not $skip -and $plan.HasRecordReplace) {
+    if ($plan.HasRecordReplace) {
       Write-Log -Message '  WARNING: This will REPLACE all existing resource records for this zone.' -Color Red
       if (-not (Confirm-DestructiveOperation -Message "  Replace all resource records for '$($plan.Origin)'?")) {
         Write-Log -Message "  -> Zone changes skipped for '$($plan.Origin)'." -Color Yellow
@@ -941,7 +951,7 @@ else {
     }
 
     # Main zone prompt
-    if (-not $skip -and $plan.ZoneChanges.Count -gt 0 -and -not $plan.HasRecordReplace) {
+    if ($plan.ZoneChanges.Count -gt 0 -and -not $plan.HasRecordReplace) {
       $changeDesc = ($plan.ZoneChanges | ForEach-Object { "$($_.Field): $($_.Current) -> $($_.Desired)" }) -join '; '
       if (-not (Confirm-DestructiveOperation -Message "  Apply zone changes for '$($plan.Origin)'?`n  $changeDesc")) {
         Write-Log -Message "  -> Zone changes skipped for '$($plan.Origin)'." -Color Yellow
@@ -960,8 +970,7 @@ else {
 }
 
 # ---- Phase 3: Apply confirmed changes ---------------------------------------
-$results = @()
-$appliedCount = 0
+$approvedCount = 0
 $_applyTotal = $confirmedPlans.Count
 $_applyIndex = 0
 
@@ -971,10 +980,20 @@ foreach ($plan in $confirmedPlans) {
 
   $_applyPct = if ($_applyTotal -gt 0) { [int](($_applyIndex / $_applyTotal) * 100) } else { 100 }
   Write-Progress -Activity 'Applying changes' -Status "$origin ($_applyIndex/$_applyTotal)" -PercentComplete $_applyPct
-  Write-Host ("`rApplying ({0}/{1}): {2,-40}" -f $_applyIndex, $_applyTotal, $origin) -NoNewline -ForegroundColor Cyan
   $entryFailed = $false
   $entryError = $null
   $entryChanges = @($plan.DomainChanges) + @($plan.ZoneChanges)
+
+  if (-not $PSCmdlet.ShouldProcess($origin, (Format-ChangeSummary $entryChanges))) {
+    $results += [PSCustomObject]@{
+      Origin  = $origin
+      Status  = if ($WhatIfPreference) { 'DryRun' } else { 'Skipped' }
+      Changes = Format-ChangeSummary $entryChanges
+      Error   = $null
+    }
+    continue
+  }
+  $approvedCount++
 
   # -- Apply domain-level changes --
   if ($plan.DomainChanges.Count -gt 0) {
@@ -995,7 +1014,7 @@ foreach ($plan in $confirmedPlans) {
       }
       else {
         try {
-          $jobInfo = Update-AutoDNSDomain -Name $origin -Body $domainBody
+          $jobInfo = Update-AutoDNSDomain -Name $origin -Body $domainBody -Confirm:$false
           if ($jobInfo) {
             Write-Log -Message "`n  -> [$origin] Nameserver update submitted (Job ID: $($jobInfo.JobId))." -Color Green
           }
@@ -1095,9 +1114,8 @@ foreach ($plan in $confirmedPlans) {
     }
     else {
       try {
-        Invoke-AutoDNSRequest -Path "/zone/$origin/$vns" -Method PUT -Body $putBody
+        $null = Invoke-AutoDNSRequest -Path "/zone/$origin/$vns" -Method PUT -Body $putBody
         Write-Log -Message "`n  -> [$origin] Zone updated successfully." -Color Green
-        $appliedCount++
       }
       catch {
         Write-Log -Message "`n  -> [$origin] Failed to update zone: $_" -Color Red
@@ -1114,7 +1132,9 @@ foreach ($plan in $confirmedPlans) {
           Write-Verbose "DNSSEC updated at domain level for '$origin'."
         }
         catch {
-          Write-Log -Message "`n  -> [$origin] Warning: DNSSEC domain update failed: $_" -Color Yellow
+          $entryFailed = $true
+          $entryError = $_.Exception.Message
+          Write-Log -Message "[$origin] DNSSEC domain update failed: $_" -Color Red
         }
       }
     }
@@ -1131,12 +1151,11 @@ foreach ($plan in $confirmedPlans) {
 }
 
 Write-Progress -Activity 'Applying changes' -Completed
-Write-Host ("`rProcessed {0} entry(ies).{1}" -f $_applyTotal, (' ' * 40)) -ForegroundColor Cyan
 
 # ---- Final tally ------------------------------------------------------------
 $failed = @($results | Where-Object { $_.Status -eq 'Failed' })
 $updated = @($results | Where-Object { $_.Status -eq 'Updated' })
-$skipped = $changePlan.Count - $results.Count
+$skipped = $changePlan.Count - $approvedCount
 
 if ($failed.Count -gt 0) {
   Write-Log -Message "`nFailures:" -Color Red
@@ -1145,7 +1164,7 @@ if ($failed.Count -gt 0) {
   }
 }
 
-if ($DryRun) {
+if ($WhatIfPreference) {
   Write-Log -Message "`nDRY RUN COMPLETE - $($changePlan.Count) entry(ies) would change. No changes were made." -Color Yellow
 }
 else {
@@ -1154,6 +1173,10 @@ else {
   Write-Log -Message "`n$tally." -Color Cyan
 }
 
-if ($PassThru -or $DryRun) {
+if ($PassThru -or $WhatIfPreference) {
   $results
+}
+
+if ($failed.Count -gt 0) {
+  exit 1
 }
