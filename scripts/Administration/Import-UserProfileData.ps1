@@ -1108,6 +1108,8 @@ function Initialize-ImportReport {
   Set-Acl -LiteralPath $Path -AclObject $_acl -WhatIf:$false
 }
 
+$_progress = New-OperationProgress -Activity 'Import user profile data' -Id 31
+
 try {
   if (-not (Test-Elevation)) {
     throw 'Run this script in an elevated PowerShell session.'
@@ -1237,7 +1239,7 @@ try {
       throw "Destination paths exceed the supported length limit:`n$_details"
     }
 
-    Write-Log -Message "Inventory and hash: $_from -> $_to" -Color Cyan
+    Write-OperationProgress -Context $_progress -Status "Inventorying $_from" -Force
     $_inventory = Get-ImportInventory -Root $_from -ExcludeDirectory $_exclude
     foreach ($_warning in @(Get-ImportWarning -Root $_from -Inventory $_inventory)) {
       $null = $_warnings.Add($_warning)
@@ -1261,7 +1263,11 @@ try {
       }
     }
 
+    $_checked = 0
     foreach ($_file in $_inventory.Files) {
+      $_checked++
+      Write-OperationProgress -Context $_progress -Current $_checked -Total $_inventory.Files.Count `
+        -Status "Checking files in $_from" -CurrentOperation $_file.RelativePath
       $_sourceFile = Join-Path $_from $_file.RelativePath
       $_file.SHA256 = (Get-FileHash -LiteralPath $_sourceFile -Algorithm SHA256).Hash
       $_targetFile = Join-Path $_to $_file.RelativePath
@@ -1397,7 +1403,8 @@ try {
         throw 'Too many excluded paths for a safe robocopy command; split the selected folders into smaller imports.'
       }
 
-      Write-Log -Message "Copying $($_entry.Source)" -Color Cyan
+      Write-OperationProgress -Context $_progress -Status "Copying folder $_index of $($_plan.Count)" `
+        -CurrentOperation $_entry.Source -Force
       $_entry.Status = 'Copying'
       Write-ImportAudit -Manifest $_manifest -Results $_results -Directory $_runDirectory
       $_copy = Invoke-SafeProcess -FilePath "$env:SystemRoot\System32\robocopy.exe" -ArgumentList $_arguments -AsResult
@@ -1407,6 +1414,8 @@ try {
         throw "Robocopy failed: $_meaning (exit $($_copy.ExitCode)); see $($_entry.CopyLog)."
       }
 
+      Write-OperationProgress -Context $_progress -Status "Verifying copied files in folder $_index of $($_plan.Count)" `
+        -CurrentOperation $_entry.Destination -Force
       $_destinationInventory = Get-ImportInventory -Root $_entry.Destination -Destination -ProfileRoot $_profile.Path
       $_junctionsAfter = @($_destinationInventory.Excluded | Where-Object { $_.Reason -eq 'SystemJunction' } | ForEach-Object { $_.Path })
       foreach ($_junction in $_junctionsAfter) {
@@ -1417,7 +1426,8 @@ try {
 
       Assert-ImportContent -Entry $_entry
       Assert-ImportProfileUnchanged -TargetProfile $_profile
-      Write-Log -Message "Applying target profile permissions: $($_entry.Destination)" -Color Cyan
+      Write-OperationProgress -Context $_progress -Status "Applying permissions to folder $_index of $($_plan.Count)" `
+        -CurrentOperation $_entry.Destination -Force
       $_permissionParameters = @{
         Path           = $_entry.Destination
         SID            = $_profile.SID
@@ -1454,6 +1464,7 @@ try {
 
     if ($RemoveSource -and $PSCmdlet.ShouldProcess($_source, 'Delete only verified imported source files and empty selected directories')) {
       Assert-ImportProfileUnchanged -TargetProfile $_profile
+      Write-OperationProgress -Context $_progress -Status 'Verifying files for source cleanup' -Force
       foreach ($_entry in $_plan) {
         Assert-ImportContent -Entry $_entry
       }
@@ -1501,6 +1512,9 @@ catch {
   $_failure = $_.Exception.Message
   $_status = 'Failed'
   Write-Log -Message "Profile import failed: $_failure" -Color Red
+}
+finally {
+  Write-OperationProgress -Context $_progress -Completed
 }
 
 $_summary = @{
