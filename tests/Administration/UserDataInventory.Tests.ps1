@@ -680,7 +680,8 @@ Describe 'Show-UserDataInventory final pass' {
       [PSCustomObject]@{ ExitCode = 1; TimedOut = $false; Cancelled = $false }
     }
 
-    $null = & $scriptPath -SourceComputer 'NEWNAME' -StagingRoot 'E:\Stage' 6>$null
+    $stagingRoot = Join-Path $folder 'Stage'
+    $null = & $scriptPath -SourceComputer 'NEWNAME' -StagingRoot $stagingRoot 6>$null
     $previewExit = $LASTEXITCODE
     $preview = @($global:WinkitFinalPassCalls.ToArray())
     $global:WinkitFinalPassCalls.Clear()
@@ -690,11 +691,12 @@ Describe 'Show-UserDataInventory final pass' {
 
     $previewExit | Should -Be 0
     $preview.Count | Should -Be 4
-    $music = @($preview | Where-Object { $_[1] -eq 'E:\Stage\User1\Music' })[0]
+    $musicTarget = Join-Path $stagingRoot 'User1\Music'
+    $music = @($preview | Where-Object { $_[1] -eq $musicTarget })[0]
     $music[0] | Should -Be '\\NEWNAME\MIGRO$\Users\User1\Music'
     $music | Should -Contain '/L'
     $music | Should -Contain '\\NEWNAME\MIGRO$\Users\User1\Music\Desktop'
-    $music | Should -Contain 'E:\Stage\User1\Music\Desktop'
+    $music | Should -Contain (Join-Path $musicTarget 'Desktop')
     $music | Should -Not -Contain 'C:\Managed\Migration\User1\Music\Desktop'
     @($preview | Where-Object { $_[0] -eq '\\server\MIGRO-HOME$' }).Count | Should -Be 1
     @($apply | Where-Object { $_ -contains '/L' }).Count | Should -Be 0
