@@ -18,6 +18,8 @@
   Search child directories below Source.
 .PARAMETER Force
   Overwrite existing destination files.
+.PARAMETER DryRun
+  Preview matching moves.
 .PARAMETER PassThru
   Return operation result objects for moved and skipped files.
 .EXAMPLE
@@ -51,6 +53,9 @@ param (
   $Force,
 
   [switch]
+  $DryRun,
+
+  [switch]
   $PassThru
 )
 
@@ -58,12 +63,19 @@ Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.0 -Force
 
 # -----------------------------------------------------------------------------
 
+if ($DryRun) {
+  $WhatIfPreference = $true
+}
+
 $_results = New-Object System.Collections.ArrayList
 $_sourcePath = (Resolve-Path -LiteralPath $Source).ProviderPath
 
 if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
   if ($PSCmdlet.ShouldProcess($Destination, 'Create destination directory')) {
-    $null = New-Item -Path $Destination -ItemType Directory -Force
+    $null = New-Item -Path $Destination -ItemType Directory -Force -ErrorAction Stop
+  }
+  elseif (-not $WhatIfPreference) {
+    return
   }
 }
 
@@ -90,12 +102,29 @@ foreach ($_file in $_files) {
   }
 
   if ($PSCmdlet.ShouldProcess($_file.FullName, "Move to $_targetPath")) {
-    Move-Item -LiteralPath $_file.FullName -Destination $_targetPath -Force:$Force
-    Write-Log -Message "Moved '$($_file.FullName)' -> '$_targetPath'." -Color Green
+    try {
+      Move-Item -LiteralPath $_file.FullName -Destination $_targetPath -Force:$Force -ErrorAction Stop
+    }
+    catch {
+      Write-Log -Message "Failed to move '$($_file.FullName)': $($_.Exception.Message)" -Color Red
+      Add-OperationResult -Results $_results -Target $_file.FullName -Source 'FileSystem' -Action 'Move' -Status 'Failed' -Detail $_.Exception.Message
+      continue
+    }
+    Write-Verbose "Moved '$($_file.FullName)' -> '$_targetPath'."
     Add-OperationResult -Results $_results -Target $_file.FullName -Source 'FileSystem' -Action 'Move' -Status 'Moved' -Detail $_targetPath
+  }
+  else {
+    Add-OperationResult -Results $_results -Target $_file.FullName -Source 'FileSystem' -Action 'Move' -Status 'Skipped' -Detail 'Not approved'
   }
 }
 
-if ($PassThru) {
+$failures = @($_results | Where-Object Status -EQ 'Failed').Count
+$moved = @($_results | Where-Object Status -EQ 'Moved').Count
+Write-Log -Message "Matched $($_files.Count) files. Moved $moved. Failed $failures." -Color Cyan
+if ($PassThru -or $DryRun) {
   $_results
+}
+
+if ($failures -gt 0) {
+  exit 1
 }
