@@ -1,7 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
-title winkit - Bootstrap Installer
 
 rem ############################################################################
 rem  winkit :: bin/bootstrap.cmd

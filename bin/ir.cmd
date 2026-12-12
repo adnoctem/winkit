@@ -1,7 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
-title winkit - IR Collector
 
 rem ############################################################################
 rem  winkit :: bin/ir.cmd

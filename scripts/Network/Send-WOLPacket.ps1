@@ -56,8 +56,6 @@ Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
 
 # -----------------------------------------------------------------------------
 
-$Host.UI.RawUI.WindowTitle = 'winkit - Send-WOLPacket'
-
 if ($DryRun) {
   $WhatIfPreference = $true
   Write-Log -Message "DRY RUN - no packets will be sent`n" -Color Yellow

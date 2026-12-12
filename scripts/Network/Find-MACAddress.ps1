@@ -127,8 +127,6 @@ Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
 
 # -----------------------------------------------------------------------------
 
-$Host.UI.RawUI.WindowTitle = 'winkit - Find-MACAddress'
-
 if ($DryRun) {
   Write-Log -Message "DRY RUN - no lookups will be performed and no packets will be sent`n" -Color Yellow
 }

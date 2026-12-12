@@ -26,6 +26,15 @@ Describe 'Installed batch launchers' {
     $env:LOCALAPPDATA = $script:previousLocalAppData
   }
 
+  It 'leaves terminal titles to the calling host' {
+    foreach ($launcher in Get-ChildItem (Join-Path $PSScriptRoot '../bin') -Filter '*.cmd') {
+      [IO.File]::ReadAllText($launcher.FullName) | Should -Not -Match '(?im)^\s*@?title\s'
+    }
+    foreach ($scriptFile in Get-ChildItem (Join-Path $PSScriptRoot '../scripts') -Recurse -Filter '*.ps1') {
+      [IO.File]::ReadAllText($scriptFile.FullName) | Should -Not -Match '(?i)(?:RawUI\.WindowTitle|\[Console\]::Title)\s*='
+    }
+  }
+
   It 'forwards arguments and preserves the child exit code for <Name>' -ForEach @(
     @{ Name = 'bootstrap'; Options = '-DryRun'; Expected = '-DryRun' }
     @{ Name = 'optimizer'; Options = 'Minimal -DryRun'; Expected = '-Profile|Minimal|-DryRun' }

@@ -1,7 +1,6 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
-title winkit - Machine Optimizer
 
 rem ############################################################################
 rem  winkit :: bin/optimizer.cmd
