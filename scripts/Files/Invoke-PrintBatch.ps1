@@ -145,7 +145,6 @@ param (
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
-$ProgressPreference = 'SilentlyContinue'
 
 if ($DryRun) {
   $WhatIfPreference = $true
@@ -156,7 +155,7 @@ $_results = New-Object System.Collections.ArrayList
 
 $sumatraDirectory = Join-Path $env:LOCALAPPDATA 'winkit\bin\sumatra'
 $sumatraDefaultPath = Join-Path $sumatraDirectory 'SumatraPDF.exe'
-$sumatraDownloadUrl = 'https://www.sumatrapdfreader.org/dl/rel/SumatraPDF-3.5.2-64.zip'
+$sumatraDownloadUrl = 'https://www.sumatrapdfreader.org/dl/rel/3.5.2/SumatraPDF-3.5.2-64.zip'
 
 # ---- Helpers ----------------------------------------------------------------
 
@@ -252,19 +251,23 @@ function Install-SumatraPortable {
   }
 
   $work = Join-Path $env:TEMP "sumatra-download-$(New-Guid)"
-  $null = New-Item -Path $work -ItemType Directory -Force -ErrorAction SilentlyContinue
-
   try {
+    $null = New-Item -Path $work -ItemType Directory -ErrorAction Stop
     $zipPath = Join-Path $work 'SumatraPDF.zip'
     Write-Log -Message 'Downloading portable SumatraPDF...' -Color Yellow
-    Invoke-WebRequest -Uri $sumatraDownloadUrl -OutFile $zipPath -UseBasicParsing -ErrorAction Stop
-
-    $null = New-Item -Path $sumatraDirectory -ItemType Directory -Force -ErrorAction SilentlyContinue
-    Expand-Archive -Path $zipPath -DestinationPath $sumatraDirectory -Force -ErrorAction Stop
-
-    if (-not (Test-Path -LiteralPath $sumatraDefaultPath -PathType Leaf)) {
-      throw "SumatraPDF.exe not found after extraction in $sumatraDirectory."
+    # Digest from ScoopInstaller/Extras at 15db6c778bae6bfb7e06b6fbb0b574d5f0f6f106 (bucket/sumatrapdf.json).
+    $download = @{
+      Uri             = $sumatraDownloadUrl
+      DestinationPath = $zipPath
+      TrustedSha256   = '66ccb395c9184dce6822dfbb9970c877383b3ead6d9417b5106a844aac512989'
+      MaximumBytes    = 32MB
+      ErrorAction     = 'Stop'
     }
+    Save-VerifiedDownload @download
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $work -ErrorAction Stop
+    $executable = Join-Path $work 'SumatraPDF-3.5.2-64.exe'
+    $null = New-Item -Path $sumatraDirectory -ItemType Directory -Force -ErrorAction Stop
+    Move-Item -LiteralPath $executable -Destination $sumatraDefaultPath -ErrorAction Stop
 
     if ($null -ne $Diagnostics) {
       Add-OperationResult -Results $Diagnostics -Target 'SumatraPDF' -Source 'Print' -Action 'Install' -Status 'Completed' -Detail "Portable SumatraPDF installed at $sumatraDefaultPath."
@@ -351,7 +354,6 @@ foreach ($file in $files) {
   $index++
   $pct = [int](($index / $total) * 100)
   Write-Progress -Activity 'Printing batch' -Status "$($file.Name) ($index/$total)" -PercentComplete $pct
-  Write-Host ("`rPrinting ({0}/{1}): {2,-60}" -f $index, $total, $file.Name) -NoNewline -ForegroundColor Cyan
 
   try {
     if ($Method -eq 'Sumatra') {
@@ -391,7 +393,6 @@ foreach ($file in $files) {
 }
 
 Write-Progress -Activity 'Printing batch' -Completed
-Write-Host ("`rPrinted {0}/{1} file(s).{2}" -f ($total - $failedCount), $total, (' ' * 40)) -ForegroundColor Cyan
 
 # ---- Summary ----------------------------------------------------------------
 
