@@ -35,11 +35,6 @@ Describe 'Installed batch launchers' {
     $launcher = Join-Path $launcherDirectory "$Name.cmd"
     $output = 'Y' | cmd.exe /d /c "call `"$launcher`" $Options" 2>&1
     $LASTEXITCODE | Should -Be 17 -Because ($output -join [Environment]::NewLine)
-    $log = Join-Path $TestDrive "winkit/logs/$Name.log"
-    $observed = @($output)
-    if (Test-Path -LiteralPath $log) {
-      $observed += Get-Content -LiteralPath $log
-    }
-    ($observed -join [Environment]::NewLine) | Should -Match ([regex]::Escape("ARGV=[$Expected]"))
+    ($output -join [Environment]::NewLine) | Should -Match ([regex]::Escape("ARGV=[$Expected]"))
   }
 }

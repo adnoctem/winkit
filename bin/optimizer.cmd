@@ -61,7 +61,7 @@ rem === Functions ===
 
 :init_log
 if not exist "%LOCALAPPDATA%\winkit\logs" mkdir "%LOCALAPPDATA%\winkit\logs"
-set "LOG=%LOCALAPPDATA%\winkit\logs\optimizer.log"
+set "WINKIT_LAUNCHER=optimizer"
 exit /b 0
 
 :show_banner
@@ -145,7 +145,7 @@ echo [INFO] Launching %PROFILE_NAME% optimization via %PS_EXE%
 rem -NoProfile keeps the run deterministic (ignores user $PROFILE customisations).
 rem -ExecutionPolicy Bypass avoids policy blocking an unsigned dev checkout;
 rem CHANGE-NOTE: drop -ExecutionPolicy once scripts are signed and AllSigned is in use.
-"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" %PROFILE_ARG% %* >> "%LOG%" 2>&1
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" %PROFILE_ARG% %*
 set "RC=%ERRORLEVEL%"
 echo.
 if not "%RC%"=="0" (

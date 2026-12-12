@@ -92,6 +92,12 @@ param (
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
 
+if ($env:WINKIT_LAUNCHER -in @('ir')) {
+  $logPath = Join-Path $env:LOCALAPPDATA "winkit\logs\$($env:WINKIT_LAUNCHER).log"
+  $null = Start-Transcript -LiteralPath $logPath -Append -ErrorAction Stop
+}
+
+
 # -----------------------------------------------------------------------------
 
 if (-not (Test-Elevation)) {

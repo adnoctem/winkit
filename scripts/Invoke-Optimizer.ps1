@@ -89,6 +89,12 @@ param (
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
 
+if ($env:WINKIT_LAUNCHER -in @('optimizer', 'server-optimizer')) {
+  $logPath = Join-Path $env:LOCALAPPDATA "winkit\logs\$($env:WINKIT_LAUNCHER).log"
+  $null = Start-Transcript -LiteralPath $logPath -Append -ErrorAction Stop
+}
+
+
 # -----------------------------------------------------------------------------
 
 if (-not (Test-Elevation)) {
@@ -203,59 +209,61 @@ if ($ListOnly) {
 $_results = New-Object System.Collections.ArrayList
 $_stepNumber = 0
 
-foreach ($_script in $_resolved) {
-  $_stepNumber++
-  $_label = "[$_stepNumber/$($_resolved.Count)] $($_script.Name)"
+$progress = New-OperationProgress -Activity "Optimizer ($_resolvedProfile)" -Id 20
+try {
+  foreach ($_script in $_resolved) {
+    $_stepNumber++
+    $_label = "[$_stepNumber/$($_resolved.Count)] $($_script.Name)"
 
-  if ($DryRun) {
-    Write-Log -Message "[DRY RUN] Would execute: $_label" -Color Yellow
-    Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Skipped' -Detail 'DryRun'
-    continue
-  }
+    Write-OperationProgress -Context $progress -Current $_stepNumber -Total $_resolved.Count -Status $_label -Force
 
-  Write-Log -Message "==> $_label" -Color Cyan
-  $_stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-  try {
-    $_childParams = @{}
-    foreach ($_key in $PSBoundParameters.Keys) {
-      if ($_key -notin @('Profile', 'StopOnError', 'ListOnly', 'DryRun', 'PassThru')) {
-        $_childParams[$_key] = $PSBoundParameters[$_key]
+    if ($DryRun) {
+      Write-Log -Message "[DRY RUN] Would execute: $_label" -Color Yellow
+      Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Skipped' -Detail 'DryRun'
+      continue
+    }
+
+    Write-Verbose $_label
+    $_stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+      $_childParams = @{}
+      foreach ($_key in $PSBoundParameters.Keys) {
+        if ($_key -notin @('Profile', 'StopOnError', 'ListOnly', 'DryRun', 'PassThru')) {
+          $_childParams[$_key] = $PSBoundParameters[$_key]
+        }
+      }
+      if ($DryRun -and -not $_childParams.ContainsKey('WhatIf')) {
+        $_childParams['WhatIf'] = $true
+      }
+      $_childParams['ErrorAction'] = 'Stop'
+
+      & $_script.Path @_childParams
+      if (-not $?) {
+        throw "$($_script.Name) exited with code $LASTEXITCODE."
+      }
+
+      $_stopwatch.Stop()
+      Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Completed' -Detail "$($_script.Name) completed in $([math]::Round($_stopwatch.Elapsed.TotalSeconds, 1))s"
+      Write-Verbose "Completed $_label in $([math]::Round($_stopwatch.Elapsed.TotalSeconds, 1))s."
+    }
+    catch {
+      $_stopwatch.Stop()
+      Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Failed' -Detail $_.Exception.Message
+      Write-Log -Message "    FAILED: $($_script.Name)" -Color Red
+
+      if ($StopOnError) {
+        Write-Log -Message "Stopping - -StopOnError is set and step '$($_script.Name)' failed." -Color Red
+        break
       }
     }
-    if ($DryRun -and -not $_childParams.ContainsKey('WhatIf')) {
-      $_childParams['WhatIf'] = $true
-    }
-    $_childParams['ErrorAction'] = 'Stop'
-
-    & $_script.Path @_childParams
-    if (-not $?) {
-      throw "$($_script.Name) exited with code $LASTEXITCODE."
-    }
-
-    $_stopwatch.Stop()
-    Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Completed' -Detail "$($_script.Name) completed in $([math]::Round($_stopwatch.Elapsed.TotalSeconds, 1))s"
-    Write-Log -Message "    done ($([math]::Round($_stopwatch.Elapsed.TotalSeconds, 1))s)" -Color Green
   }
-  catch {
-    $_stopwatch.Stop()
-    Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Failed' -Detail $_.Exception.Message
-    Write-Log -Message "    FAILED: $($_script.Name)" -Color Red
-
-    if ($StopOnError) {
-      Write-Log -Message "Stopping - -StopOnError is set and step '$($_script.Name)' failed." -Color Red
-      break
-    }
-  }
+}
+finally {
+  Write-OperationProgress -Context $progress -Completed
 }
 
 # ---- Summary -----------------------------------------------------------------
 Write-Log -Message "`n=== Optimizer summary (profile: $_resolvedProfile) ===" -Color Cyan
-
-foreach ($_result in $_results) {
-  $_status = if ($_result.Status -eq 'Completed') { 'OK' } else { if ($_result.Status -eq 'Failed') { 'FAIL' } else { 'SKIP' } }
-  $_color = if ($_result.Status -eq 'Completed') { 'Green' } elseif ($_result.Status -eq 'Failed') { 'Red' } else { 'Gray' }
-  Write-Log -Message "  [$_status] $($_result.Target)" -Color $_color
-}
 
 $_failedCount = @($_results | Where-Object { $_.Status -eq 'Failed' }).Count
 $_completedCount = @($_results | Where-Object { $_.Status -eq 'Completed' }).Count
