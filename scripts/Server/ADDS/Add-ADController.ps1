@@ -204,7 +204,6 @@ param (
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
-$ProgressPreference = 'SilentlyContinue'
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -891,12 +890,9 @@ function Invoke-PromotePhase {
     $elapsedSeconds = [int]$elapsedTime.TotalSeconds
     $promotePct = [int][math]::Min(($elapsedSeconds / ($OperationTimeoutMinutes * 60)) * 100, 100)
     Write-Progress -Activity 'Promoting domain controller' -Status "elapsed: $elapsedSeconds s (watchdog $OperationTimeoutMinutes min), job state: $($promoteJob.State)" -PercentComplete $promotePct
-    Write-Host ("`rPromoting ({0}s elapsed): {1,-40}" -f $elapsedSeconds, $Server) -NoNewline -ForegroundColor Cyan
     Start-Sleep -Seconds 10
   }
   Write-Progress -Activity 'Promoting domain controller' -Completed
-  $promoteTotalSeconds = [int]((Get-Date) - $promoteStartedAt).TotalSeconds
-  Write-Host ("`rPromotion finished ({0}s).{1}" -f $promoteTotalSeconds, (' ' * 40)) -ForegroundColor Cyan
 
   if ($promoteTimedOut) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
@@ -1016,14 +1012,12 @@ function Invoke-VerifyPhase {
     $elapsedSeconds = [int]$elapsedTime.TotalSeconds
     $readinessPct = [int][math]::Min(($elapsedSeconds / ($OperationTimeoutMinutes * 60)) * 100, 100)
     Write-Progress -Activity 'Waiting for AD readiness' -Status "attempt $attempts, $elapsedSeconds s / $OperationTimeoutMinutes min" -PercentComplete $readinessPct
-    Write-Host ("`rWaiting for AD readiness ({0}s, attempt {1}): {2,-40}" -f $elapsedSeconds, $attempts, $Server) -NoNewline -ForegroundColor Cyan
     if (-not $ready) {
       Start-Sleep -Seconds 10
     }
   }
   Write-Progress -Activity 'Waiting for AD readiness' -Completed
   $readyAfterSeconds = [int]((Get-Date) - $pollStarted).TotalSeconds
-  Write-Host ("`rAD readiness poll finished ({0}s).{1}" -f $readyAfterSeconds, (' ' * 40)) -ForegroundColor Cyan
 
   Add-OperationResult -Results $diagnostics -Target $Server -Source 'AD' -Action 'Readiness' -Status $(if ($ready) { 'Completed' } else { 'Failed' }) -Detail "attempts: $attempts, readyAfterSeconds: $readyAfterSeconds"
 
@@ -1324,12 +1318,9 @@ function Invoke-DemotePhase {
     $elapsedSeconds = [int]$elapsedTime.TotalSeconds
     $demotePct = [int][math]::Min(($elapsedSeconds / ($OperationTimeoutMinutes * 60)) * 100, 100)
     Write-Progress -Activity 'Demoting old domain controller' -Status "elapsed: $elapsedSeconds s (watchdog $OperationTimeoutMinutes min), job state: $($demoteJob.State)" -PercentComplete $demotePct
-    Write-Host ("`rDemoting ({0}s elapsed): {1,-40}" -f $elapsedSeconds, $DemoteOldController) -NoNewline -ForegroundColor Cyan
     Start-Sleep -Seconds 10
   }
   Write-Progress -Activity 'Demoting old domain controller' -Completed
-  $demoteTotalSeconds = [int]((Get-Date) - $demoteStartedAt).TotalSeconds
-  Write-Host ("`rDemotion finished ({0}s).{1}" -f $demoteTotalSeconds, (' ' * 40)) -ForegroundColor Cyan
 
   if ($demoteTimedOut) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
@@ -1370,13 +1361,11 @@ function Invoke-DemotePhase {
       $elapsedSeconds = [int]$elapsedTime.TotalSeconds
       $rebootPct = [int][math]::Min(($elapsedSeconds / 900) * 100, 100)
       Write-Progress -Activity 'Rebooting old domain controller' -Status "waiting for WinRM ($elapsedSeconds s / 900 s)" -PercentComplete $rebootPct
-      Write-Host ("`rRebooting old DC ({0}s / 900s): {1,-40}" -f $elapsedSeconds, $DemoteOldController) -NoNewline -ForegroundColor Cyan
       if (-not $winrmBack) {
         Start-Sleep -Seconds 5
       }
     }
     Write-Progress -Activity 'Rebooting old domain controller' -Completed
-    Write-Host ("`rOld DC reboot finished.{0}" -f (' ' * 40)) -ForegroundColor Cyan
 
     if (-not $winrmBack) {
       throw 'WinRM did not come back within 900 seconds after the old controller reboot.'
@@ -1463,14 +1452,11 @@ function Invoke-RebootTarget {
       $elapsedSeconds = [int]$elapsedTime.TotalSeconds
       $rebootPct = [int][math]::Min(($elapsedSeconds / 900) * 100, 100)
       Write-Progress -Activity 'Rebooting target' -Status "waiting for WinRM ($elapsedSeconds s / 900 s)" -PercentComplete $rebootPct
-      Write-Host ("`rRebooting ({0}s / 900s): {1,-40}" -f $elapsedSeconds, $Server) -NoNewline -ForegroundColor Cyan
       if (-not $winrmBack) {
         Start-Sleep -Seconds 5
       }
     }
     Write-Progress -Activity 'Rebooting target' -Completed
-    $rebootTotalSeconds = [int]((Get-Date) - $rebootStartedAt).TotalSeconds
-    Write-Host ("`rReboot finished ({0}s).{1}" -f $rebootTotalSeconds, (' ' * 40)) -ForegroundColor Cyan
 
     if (-not $winrmBack) {
       throw 'WinRM did not come back within 900 seconds after the reboot.'

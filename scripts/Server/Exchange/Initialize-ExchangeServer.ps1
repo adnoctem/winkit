@@ -193,7 +193,6 @@ param (
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.1 -Force
-$ProgressPreference = 'SilentlyContinue'
 
 # ---------------------------------------------------------------------------
 # Versioned data table.
@@ -574,7 +573,6 @@ function Invoke-SetupExeStep {
     $elapsedSeconds = [int]$elapsedTime.TotalSeconds
     $setupPct = [int][math]::Min(($elapsedSeconds / ($SetupTimeoutMinutes * 60)) * 100, 100)
     Write-Progress -Activity "Exchange Setup: $StepName" -Status "elapsed: $elapsedSeconds s / $SetupTimeoutMinutes min, job state: $setupJobState" -PercentComplete $setupPct
-    Write-Host ("`r$StepName ({0}s / {1}min): {2,-40}" -f $elapsedSeconds, $SetupTimeoutMinutes, $setupJobState) -NoNewline -ForegroundColor Cyan
     if ((Get-Date) -gt $pollDeadline) {
       $setupTimedOut = $true
       break
@@ -582,8 +580,6 @@ function Invoke-SetupExeStep {
     Start-Sleep -Seconds 15
   }
   Write-Progress -Activity "Exchange Setup: $StepName" -Completed
-  $setupTotalSeconds = [int]((Get-Date) - $pollStartedAt).TotalSeconds
-  Write-Host ("`r$StepName finished ({0}s).{1}" -f $setupTotalSeconds, (' ' * 40)) -ForegroundColor Cyan
 
   if ($setupTimedOut -or $setupJobState -eq 'Missing') {
     Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'ExchangeSetup' -Action 'Invoke' -Status 'Unknown' -Detail "Setup.exe still running past the $SetupTimeoutMinutes minute ceiling (job state: $setupJobState). Do not re-run blindly - check the log for progress first."
@@ -699,7 +695,6 @@ function Install-ExchangeFeature {
     $elapsedSeconds = [int]$elapsedTime.TotalSeconds
     $featurePct = [int][math]::Min(($elapsedSeconds / ($OperationTimeoutMinutes * 60)) * 100, 100)
     Write-Progress -Activity 'Installing Exchange prerequisites (Windows features)' -Status "elapsed: $elapsedSeconds s / $OperationTimeoutMinutes min, job state: $featureJobState" -PercentComplete $featurePct
-    Write-Host ("`rInstalling Windows features ({0}s / {1}min): {2,-40}" -f $elapsedSeconds, $OperationTimeoutMinutes, $featureJobState) -NoNewline -ForegroundColor Cyan
     if ((Get-Date) -gt $featurePollDeadline) {
       $featureTimedOut = $true
       break
@@ -707,8 +702,6 @@ function Install-ExchangeFeature {
     Start-Sleep -Seconds 15
   }
   Write-Progress -Activity 'Installing Exchange prerequisites (Windows features)' -Completed
-  $featureTotalSeconds = [int]((Get-Date) - $featurePollStartedAt).TotalSeconds
-  Write-Host ("`rWindows feature install finished ({0}s).{1}" -f $featureTotalSeconds, (' ' * 40)) -ForegroundColor Cyan
 
   if ($featureTimedOut -or $featureJobState -eq 'Missing') {
     Add-OperationResult -Results $Diagnostics -Target 'WindowsFeatures' -Source 'ExchangePrereq' -Action 'Install' -Status 'Unknown' -Detail "Feature install still running past the $OperationTimeoutMinutes minute ceiling (job state: $featureJobState)."
@@ -935,14 +928,11 @@ function Invoke-RebootTarget {
       $elapsedSeconds = [int]$elapsedTime.TotalSeconds
       $rebootPct = [int][math]::Min(($elapsedSeconds / 900) * 100, 100)
       Write-Progress -Activity 'Rebooting target' -Status "waiting for WinRM ($elapsedSeconds s / 900 s)" -PercentComplete $rebootPct
-      Write-Host ("`rRebooting ({0}s / 900s): {1,-40}" -f $elapsedSeconds, $Server) -NoNewline -ForegroundColor Cyan
       if (-not $winrmBack) {
         Start-Sleep -Seconds 5
       }
     }
     Write-Progress -Activity 'Rebooting target' -Completed
-    $rebootTotalSeconds = [int]((Get-Date) - $rebootStartedAt).TotalSeconds
-    Write-Host ("`rReboot finished ({0}s).{1}" -f $rebootTotalSeconds, (' ' * 40)) -ForegroundColor Cyan
 
     if (-not $winrmBack) {
       throw 'WinRM did not come back within 900 seconds after the reboot.'
