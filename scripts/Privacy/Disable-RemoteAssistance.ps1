@@ -88,33 +88,42 @@ $raSettings = @(
 $targetLabel = if ($Undo) { 'Restoring' } else { 'Applying' }
 $anyChanges = $false
 
-foreach ($entry in $raSettings) {
-  $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+$settingProgress = New-OperationProgress -Activity 'RemoteAssistance settings' -Id 21
+$settingIndex = 0
+try {
+  foreach ($entry in $raSettings) {
+    $settingIndex++
+    Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $raSettings.Count -Status "$settingIndex / $($raSettings.Count) | $($entry.Name)"
+    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
 
-  if ($Undo -and $null -eq $entry.Default) {
-    Write-Log -Message "$targetLabel Remote Assistance setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
-      continue
+    if ($Undo -and $null -eq $entry.Default) {
+      Write-Verbose "$targetLabel Remote Assistance setting: Remove '$($entry.Name)' - $($entry.Description)"
+      if ($DryRun) {
+        Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
+        continue
+      }
+      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
     }
-    $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
-  }
-  else {
-    Write-Log -Message "$targetLabel Remote Assistance setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
-      continue
+    else {
+      Write-Verbose "$targetLabel Remote Assistance setting: $($entry.Name) = '$targetValue' - $($entry.Description)"
+      if ($DryRun) {
+        Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
+        continue
+      }
+      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
     }
-    $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-  }
 
-  if ($result) {
-    Write-Log -Message "  -> $($result.Status)" -Color Gray
-    if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true }
+    if ($result) {
+      Write-Verbose "$($entry.Name): $($result.Status)"
+      if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true }
+    }
+    else {
+      Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
+    }
   }
-  else {
-    Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
-  }
+}
+finally {
+  Write-OperationProgress -Context $settingProgress -Completed
 }
 
 if ($DryRun) { Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow }

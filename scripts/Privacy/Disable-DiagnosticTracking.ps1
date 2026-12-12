@@ -210,20 +210,34 @@ if ($PSBoundParameters.ContainsKey('Config')) {
 
 $targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
 $anyChanges = $false
-foreach ($entry in $diagnosticSettings) {
-  $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-  if ($Undo -and $null -eq $entry.Default) {
-    Write-Log -Message "$targetLabel diagnostic tracking setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
-    if ($DryRun) { Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray; continue }
-    $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+$settingProgress = New-OperationProgress -Activity 'DiagnosticTracking settings' -Id 21
+$settingIndex = 0
+try {
+  foreach ($entry in $diagnosticSettings) {
+    $settingIndex++
+    Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $diagnosticSettings.Count -Status "$settingIndex / $($diagnosticSettings.Count) | $($entry.Name)"
+    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+    if ($Undo -and $null -eq $entry.Default) {
+      Write-Verbose "$targetLabel diagnostic tracking setting: Remove '$($entry.Name)' - $($entry.Description)"
+      if ($DryRun) { Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray; continue }
+      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+    }
+    else {
+      Write-Verbose "$targetLabel diagnostic tracking setting: $($entry.Name) = '$targetValue' - $($entry.Description)"
+      if ($DryRun) { Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray; continue }
+      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
+    }
+    if ($result) {
+      Write-Verbose "$($entry.Name): $($result.Status)"
+      if ($result.Status -in @('Created', 'Updated', 'Removed')) {
+        $anyChanges = $true
+      }
+    }
+    else { Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red }
   }
-  else {
-    Write-Log -Message "$targetLabel diagnostic tracking setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-    if ($DryRun) { Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray; continue }
-    $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-  }
-  if ($result) { Write-Log -Message "  -> $($result.Status)" -Color Gray; if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true } }
-  else { Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red }
+}
+finally {
+  Write-OperationProgress -Context $settingProgress -Completed
 }
 
 if ($DryRun) { Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow }

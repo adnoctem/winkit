@@ -229,37 +229,46 @@ if ($PSBoundParameters.ContainsKey('Config')) {
 }
 
 $targetLabel = if ($Undo) { 'Restoring' } else { 'Applying' }
-foreach ($entry in $updateSettings) {
-  $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-  $target = "$($entry.Path)\$($entry.Name)"
-  if ($Undo -and $null -eq $entry.Default) {
-    Write-Log -Message "$targetLabel update setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would remove $target" -Color Gray
-      Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action 'RemoveValue' -Status 'Skipped' -Detail 'DryRun'
-      continue
+$settingProgress = New-OperationProgress -Activity 'Updates settings' -Id 21
+$settingIndex = 0
+try {
+  foreach ($entry in $updateSettings) {
+    $settingIndex++
+    Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $updateSettings.Count -Status "$settingIndex / $($updateSettings.Count) | $($entry.Name)"
+    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+    $target = "$($entry.Path)\$($entry.Name)"
+    if ($Undo -and $null -eq $entry.Default) {
+      Write-Verbose "$targetLabel update setting: Remove '$($entry.Name)' - $($entry.Description)"
+      if ($DryRun) {
+        Write-Log -Message "  -> Would remove $target" -Color Gray
+        Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action 'RemoveValue' -Status 'Skipped' -Detail 'DryRun'
+        continue
+      }
+      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+      $action = 'RemoveValue'
     }
-    $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
-    $action = 'RemoveValue'
-  }
-  else {
-    Write-Log -Message "$targetLabel update setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would set $target = '$targetValue' ($($entry.Type))" -Color Gray
-      Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action 'SetValue' -Status 'Skipped' -Detail 'DryRun'
-      continue
+    else {
+      Write-Verbose "$targetLabel update setting: $($entry.Name) = '$targetValue' - $($entry.Description)"
+      if ($DryRun) {
+        Write-Log -Message "  -> Would set $target = '$targetValue' ($($entry.Type))" -Color Gray
+        Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action 'SetValue' -Status 'Skipped' -Detail 'DryRun'
+        continue
+      }
+      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
+      $action = 'SetValue'
     }
-    $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-    $action = 'SetValue'
+    if ($result) {
+      Write-Verbose "$($entry.Name): $($result.Status)"
+      Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action $action -Status $result.Status -Detail $entry.Description
+    }
+    else {
+      Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
+      Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action $action -Status 'Failed' -Detail "Could not process '$($entry.Name)'."
+    }
   }
-  if ($result) {
-    Write-Log -Message "  -> $($result.Status)" -Color Gray
-    Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action $action -Status $result.Status -Detail $entry.Description
-  }
-  else {
-    Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
-    Add-OperationResult -Results $results -Target $target -Source 'Registry' -Action $action -Status 'Failed' -Detail "Could not process '$($entry.Name)'."
-  }
+}
+finally {
+  Write-OperationProgress -Context $settingProgress -Completed
 }
 
 $_changed = @($results | Where-Object { $_.Status -in @('Created', 'Updated', 'Removed') }).Count

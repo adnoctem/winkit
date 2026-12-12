@@ -403,32 +403,41 @@ try {
   $targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
   $anyChanges = $false
 
-  foreach ($entry in $contentDeliverySettings) {
-    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-    if (($Undo -and $null -eq $entry.Default) -or ((-not $Undo) -and $null -eq $entry.Preferred)) {
-      Write-Log -Message "$targetLabel Content Delivery setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
-      if ($DryRun) {
-        Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
-        continue
+  $settingProgress = New-OperationProgress -Activity 'ContentDelivery settings' -Id 21
+  $settingIndex = 0
+  try {
+    foreach ($entry in $contentDeliverySettings) {
+      $settingIndex++
+      Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $contentDeliverySettings.Count -Status "$settingIndex / $($contentDeliverySettings.Count) | $($entry.Name)"
+      $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+      if (($Undo -and $null -eq $entry.Default) -or ((-not $Undo) -and $null -eq $entry.Preferred)) {
+        Write-Verbose "$targetLabel Content Delivery setting: Remove '$($entry.Name)' - $($entry.Description)"
+        if ($DryRun) {
+          Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
+          continue
+        }
+        $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
       }
-      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
-    }
-    else {
-      Write-Log -Message "$targetLabel Content Delivery setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-      if ($DryRun) {
-        Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
-        continue
+      else {
+        Write-Verbose "$targetLabel Content Delivery setting: $($entry.Name) = '$targetValue' - $($entry.Description)"
+        if ($DryRun) {
+          Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
+          continue
+        }
+        $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
       }
-      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-    }
 
-    if ($result) {
-      Write-Log -Message "  -> $($result.Status)" -Color Gray
-      if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true }
+      if ($result) {
+        Write-Verbose "$($entry.Name): $($result.Status)"
+        if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true }
+      }
+      else {
+        Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
+      }
     }
-    else {
-      Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
-    }
+  }
+  finally {
+    Write-OperationProgress -Context $settingProgress -Completed
   }
 
   if ($DryRun) {
