@@ -165,7 +165,10 @@ function Invoke-BootstrapStep {
     if ($WhatIfPreference) { $childArgs['WhatIf'] = $true }
     if ($VerbosePreference -eq 'Continue') { $childArgs['Verbose'] = $true }
     if ($DryRun) { $childArgs['DryRun'] = $true }
-    & $path @childArgs
+    $null = & $path @childArgs
+    if (-not $?) {
+      throw "$Name exited with code $LASTEXITCODE."
+    }
     Write-Log -Message "    $Name complete." -Color Green
     return $true
   }
@@ -202,7 +205,7 @@ if (-not $SkipPath) {
   Write-Log -Message '==> Register bin/ on system PATH' -Color Cyan
   try {
     $_pathResult = Add-SystemPath -Directory $BinDirectory
-    $_stepResults['path'] = $_pathResult
+    $_stepResults['path'] = $_pathResult -or $WhatIfPreference
     Add-OperationResult -Results $_results -Target 'SystemPath' -Source 'Bootstrap' -Action 'SetPath' -Status $(if ($_pathResult) { 'Completed' } else { 'Skipped' }) -Detail $BinDirectory
   }
   catch {

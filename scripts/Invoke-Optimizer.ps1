@@ -228,6 +228,9 @@ foreach ($_script in $_resolved) {
     $_childParams['ErrorAction'] = 'Stop'
 
     & $_script.Path @_childParams
+    if (-not $?) {
+      throw "$($_script.Name) exited with code $LASTEXITCODE."
+    }
 
     $_stopwatch.Stop()
     Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Completed' -Detail "$($_script.Name) completed in $([math]::Round($_stopwatch.Elapsed.TotalSeconds, 1))s"

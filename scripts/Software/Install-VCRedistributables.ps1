@@ -206,4 +206,7 @@ if ($PassThru -or $DryRun) {
   $_results
 }
 
+if (@($_results | Where-Object Status -EQ 'Failed').Count -gt 0) {
+  exit 1
+}
 exit 0
