@@ -226,21 +226,35 @@ try {
   $targetLabel = if ($Undo) { 'Restoring' } else { 'Applying' }
   $anyChanges = $false
 
-  foreach ($entry in $notificationSettings) {
-    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-    if ($null -eq $targetValue) {
-      if ($Undo) { Write-Log -Message "$targetLabel notification setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow }
-      else { Write-Log -Message "Skipping notification setting '$($entry.Name)' - Preferred is null. Enable through JSON config if desired." -Color Gray; continue }
-      if ($DryRun) { Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray; continue }
-      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+  $settingProgress = New-OperationProgress -Activity 'Notifications settings' -Id 21
+  $settingIndex = 0
+  try {
+    foreach ($entry in $notificationSettings) {
+      $settingIndex++
+      Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $notificationSettings.Count -Status "$settingIndex / $($notificationSettings.Count) | $($entry.Name)"
+      $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+      if ($null -eq $targetValue) {
+        if ($Undo) { Write-Verbose "$targetLabel notification setting: Remove '$($entry.Name)' - $($entry.Description)" }
+        else { Write-Log -Message "Skipping notification setting '$($entry.Name)' - Preferred is null. Enable through JSON config if desired." -Color Gray; continue }
+        if ($DryRun) { Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray; continue }
+        $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+      }
+      else {
+        Write-Verbose "$targetLabel notification setting: $($entry.Name) = '$targetValue' - $($entry.Description)"
+        if ($DryRun) { Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray; continue }
+        $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
+      }
+      if ($result) {
+        Write-Verbose "$($entry.Name): $($result.Status)"
+        if ($result.Status -in @('Created', 'Updated', 'Removed')) {
+          $anyChanges = $true
+        }
+      }
+      else { Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red }
     }
-    else {
-      Write-Log -Message "$targetLabel notification setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-      if ($DryRun) { Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray; continue }
-      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-    }
-    if ($result) { Write-Log -Message "  -> $($result.Status)" -Color Gray; if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true } }
-    else { Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red }
+  }
+  finally {
+    Write-OperationProgress -Context $settingProgress -Completed
   }
 
   if ($DryRun) { Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow }

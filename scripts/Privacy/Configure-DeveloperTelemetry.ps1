@@ -329,21 +329,35 @@ try {
 
   $targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
   $anyChanges = $false
-  foreach ($entry in $developerSettings) {
-    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-    if ($null -eq $targetValue) {
-      if ($Undo) { Write-Log -Message "$targetLabel developer telemetry setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow }
-      else { Write-Log -Message "Skipping developer telemetry setting '$($entry.Name)' - Preferred is null. Enable through JSON config if desired." -Color Gray; continue }
-      if ($DryRun) { Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray; continue }
-      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+  $settingProgress = New-OperationProgress -Activity 'DeveloperTelemetry settings' -Id 21
+  $settingIndex = 0
+  try {
+    foreach ($entry in $developerSettings) {
+      $settingIndex++
+      Write-OperationProgress -Context $settingProgress -Current $settingIndex -Total $developerSettings.Count -Status "$settingIndex / $($developerSettings.Count) | $($entry.Name)"
+      $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+      if ($null -eq $targetValue) {
+        if ($Undo) { Write-Verbose "$targetLabel developer telemetry setting: Remove '$($entry.Name)' - $($entry.Description)" }
+        else { Write-Log -Message "Skipping developer telemetry setting '$($entry.Name)' - Preferred is null. Enable through JSON config if desired." -Color Gray; continue }
+        if ($DryRun) { Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray; continue }
+        $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+      }
+      else {
+        Write-Verbose "$targetLabel developer telemetry setting: $($entry.Name) = '$targetValue' - $($entry.Description)"
+        if ($DryRun) { Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray; continue }
+        $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
+      }
+      if ($result) {
+        Write-Verbose "$($entry.Name): $($result.Status)"
+        if ($result.Status -in @('Created', 'Updated', 'Removed')) {
+          $anyChanges = $true
+        }
+      }
+      else { Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red }
     }
-    else {
-      Write-Log -Message "$targetLabel developer telemetry setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-      if ($DryRun) { Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray; continue }
-      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
-    }
-    if ($result) { Write-Log -Message "  -> $($result.Status)" -Color Gray; if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true } }
-    else { Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red }
+  }
+  finally {
+    Write-OperationProgress -Context $settingProgress -Completed
   }
 
   if ($DryRun) { Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow }
