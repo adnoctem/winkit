@@ -97,10 +97,8 @@ param (
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.0 -Force
-$ProgressPreference = 'SilentlyContinue'
 
 $healthCheckerUrl = 'https://github.com/microsoft/CSS-Exchange/releases/latest/download/HealthChecker.ps1'
-$healthCheckerRemoteDirectory = 'C:\Windows\Temp\winkit-healthchecker'
 
 $startedAt = (Get-Date).ToUniversalTime().ToString('o')
 $sessionOption = New-PSSessionOption -OperationTimeout ([int]($OperationTimeoutMinutes * 60000)) -IdleTimeout ([int]($OperationTimeoutMinutes * 60000))
@@ -248,115 +246,116 @@ foreach ($check in @($result.Checks)) {
 
 $healthCheckerEntries = New-Object System.Collections.ArrayList
 
-if ($IncludeHealthChecker) {
-  $localHealthChecker = Join-Path $env:TEMP 'winkit-HealthChecker.ps1'
+if ($IncludeHealthChecker -and $PSCmdlet.ShouldProcess($Server, 'Download, verify and run the Microsoft Exchange Health Checker')) {
+  $runId = New-Guid
+  $localHealthChecker = Join-Path $env:TEMP "winkit-HealthChecker-$runId.ps1"
+  $healthCheckerRemoteDirectory = "C:\Windows\Temp\winkit-healthchecker\$runId"
   try {
     Write-Log -Message 'Downloading the CSS Exchange Health Checker...' -Color Yellow
     Invoke-WebRequest -Uri $healthCheckerUrl -OutFile $localHealthChecker -UseBasicParsing -ErrorAction Stop
-  }
-  catch {
-    Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Failed' -Detail "Download failed: $($_.Exception.Message)"
-  }
+    $signature = Get-AuthenticodeSignature -LiteralPath $localHealthChecker -ErrorAction Stop
+    if ($signature.Status -ne 'Valid' -or
+      $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -ne 'Microsoft Corporation') {
+      throw 'The downloaded file requires a valid Microsoft Corporation signature.'
+    }
 
-  if (Test-Path -LiteralPath $localHealthChecker) {
-    try {
-      $directorySetupScript = {
-        param($directory)
-        $null = New-Item -Path $directory -ItemType Directory -Force
-      }
-      $null = Invoke-Command -Session $session -ArgumentList $healthCheckerRemoteDirectory -ScriptBlock $directorySetupScript -ErrorAction Stop
+    $directorySetupScript = {
+      param($directory)
+      $null = New-Item -Path $directory -ItemType Directory -Force
+    }
+    $null = Invoke-Command -Session $session -ArgumentList $healthCheckerRemoteDirectory -ScriptBlock $directorySetupScript -ErrorAction Stop
 
-      Copy-Item -LiteralPath $localHealthChecker -Destination (Join-Path $healthCheckerRemoteDirectory 'HealthChecker.ps1') -ToSession $session -ErrorAction Stop
+    Copy-Item -LiteralPath $localHealthChecker -Destination (Join-Path $healthCheckerRemoteDirectory 'HealthChecker.ps1') -ToSession $session -ErrorAction Stop
 
-      $healthJobScript = {
-        param($directory)
-        $inner = {
-          param($dir)
-          $scriptPath = Join-Path $dir 'HealthChecker.ps1'
-          $command = "& '$scriptPath' -Server `$env:COMPUTERNAME -OutputFilePath '$dir' -SkipVersionCheck"
-          $process = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command) -Wait -PassThru -NoNewWindow -ErrorAction Stop
-          $reports = @(Get-ChildItem -Path $dir -File | Select-Object -ExpandProperty FullName)
-          [pscustomobject]@{
-            ExitCode = $process.ExitCode
-            Reports  = $reports
-          }
+    $healthJobScript = {
+      param($directory)
+      $inner = {
+        param($dir)
+        $scriptPath = Join-Path $dir 'HealthChecker.ps1'
+        $command = "& '$scriptPath' -Server `$env:COMPUTERNAME -OutputFilePath '$dir' -SkipVersionCheck"
+        $process = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $command) -Wait -PassThru -NoNewWindow -ErrorAction Stop
+        $reports = @(Get-ChildItem -Path $dir -File | Select-Object -ExpandProperty FullName)
+        [pscustomobject]@{
+          ExitCode = $process.ExitCode
+          Reports  = $reports
         }
-        $job = Start-Job -ScriptBlock $inner -ArgumentList $directory
-        $job.Id
       }
-      $healthJobId = Invoke-Command -Session $session -ArgumentList $healthCheckerRemoteDirectory -ScriptBlock $healthJobScript -ErrorAction Stop
+      $job = Start-Job -ScriptBlock $inner -ArgumentList $directory
+      $job.Id
+    }
+    $healthJobId = Invoke-Command -Session $session -ArgumentList $healthCheckerRemoteDirectory -ScriptBlock $healthJobScript -ErrorAction Stop
 
-      $healthJobStateScript = {
+    $healthJobStateScript = {
+      param($id)
+      $job = Get-Job -Id $id -ErrorAction SilentlyContinue
+      if ($job) { $job.State } else { 'Missing' }
+    }
+
+    $healthPollStartedAt = Get-Date
+    $healthPollDeadline = $healthPollStartedAt.AddMinutes($HealthCheckerTimeoutMinutes)
+    $healthJobState = 'Running'
+    $healthTimedOut = $false
+    while ($healthJobState -notin @('Completed', 'Failed', 'Missing')) {
+      try {
+        $healthJobState = Invoke-Command -Session $session -ArgumentList $healthJobId -ScriptBlock $healthJobStateScript -ErrorAction Stop
+      }
+      catch {
+        $healthJobState = 'Missing'
+      }
+      $elapsedTime = (Get-Date) - $healthPollStartedAt
+      $elapsedSeconds = [int]$elapsedTime.TotalSeconds
+      $healthPct = [int][math]::Min(($elapsedSeconds / ($HealthCheckerTimeoutMinutes * 60)) * 100, 100)
+      Write-Progress -Activity 'CSS Exchange Health Checker' -Status "elapsed: $elapsedSeconds s / $HealthCheckerTimeoutMinutes min, job state: $healthJobState" -PercentComplete $healthPct
+
+      if ((Get-Date) -gt $healthPollDeadline) {
+        $healthTimedOut = $true
+        break
+      }
+      Start-Sleep -Seconds 20
+    }
+    Write-Progress -Activity 'CSS Exchange Health Checker' -Completed
+
+
+
+    if ($healthTimedOut -or $healthJobState -eq 'Missing') {
+      Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Unknown' -Detail "Health Checker still running past the $HealthCheckerTimeoutMinutes minute ceiling (job state: $healthJobState)."
+    }
+    else {
+      $healthHarvestScript = {
         param($id)
         $job = Get-Job -Id $id -ErrorAction SilentlyContinue
-        if ($job) { $job.State } else { 'Missing' }
-      }
-
-      $healthPollStartedAt = Get-Date
-      $healthPollDeadline = $healthPollStartedAt.AddMinutes($HealthCheckerTimeoutMinutes)
-      $healthJobState = 'Running'
-      $healthTimedOut = $false
-      while ($healthJobState -notin @('Completed', 'Failed', 'Missing')) {
+        if (-not $job) {
+          return $null
+        }
+        $output = @()
         try {
-          $healthJobState = Invoke-Command -Session $session -ArgumentList $healthJobId -ScriptBlock $healthJobStateScript -ErrorAction Stop
+          $output = @(Receive-Job -Id $id -ErrorAction Stop)
         }
         catch {
-          $healthJobState = 'Missing'
+          $output = @()
         }
-        $elapsedTime = (Get-Date) - $healthPollStartedAt
-        $elapsedSeconds = [int]$elapsedTime.TotalSeconds
-        $healthPct = [int][math]::Min(($elapsedSeconds / ($HealthCheckerTimeoutMinutes * 60)) * 100, 100)
-        Write-Progress -Activity 'CSS Exchange Health Checker' -Status "elapsed: $elapsedSeconds s / $HealthCheckerTimeoutMinutes min, job state: $healthJobState" -PercentComplete $healthPct
-        Write-Host ("`rHealth Checker ({0}s / {1}min): {2,-40}" -f $elapsedSeconds, $HealthCheckerTimeoutMinutes, $healthJobState) -NoNewline -ForegroundColor Cyan
-        if ((Get-Date) -gt $healthPollDeadline) {
-          $healthTimedOut = $true
-          break
-        }
-        Start-Sleep -Seconds 20
+        Remove-Job -Id $id -Force -ErrorAction SilentlyContinue
+        if ($output.Count -gt 0) { $output[0] } else { $null }
       }
-      Write-Progress -Activity 'CSS Exchange Health Checker' -Completed
-      $healthTotalSeconds = [int]((Get-Date) - $healthPollStartedAt).TotalSeconds
-      Write-Host ("`rHealth Checker finished ({0}s).{1}" -f $healthTotalSeconds, (' ' * 40)) -ForegroundColor Cyan
+      $healthRun = Invoke-Command -Session $session -ArgumentList $healthJobId -ScriptBlock $healthHarvestScript -ErrorAction Stop
 
-      if ($healthTimedOut -or $healthJobState -eq 'Missing') {
-        Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Unknown' -Detail "Health Checker still running past the $HealthCheckerTimeoutMinutes minute ceiling (job state: $healthJobState)."
+      if (-not $healthRun) {
+        Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Warn' -Detail 'Health Checker job produced no result object; report files may still be present.'
+      }
+      elseif ($healthRun.ExitCode -ne 0) {
+        Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Warn' -Detail "Health Checker exited with code $($healthRun.ExitCode); report files may still be present."
       }
       else {
-        $healthHarvestScript = {
-          param($id)
-          $job = Get-Job -Id $id -ErrorAction SilentlyContinue
-          if (-not $job) {
-            return $null
-          }
-          $output = @()
-          try {
-            $output = @(Receive-Job -Id $id -ErrorAction Stop)
-          }
-          catch {
-            $output = @()
-          }
-          Remove-Job -Id $id -Force -ErrorAction SilentlyContinue
-          if ($output.Count -gt 0) { $output[0] } else { $null }
-        }
-        $healthRun = Invoke-Command -Session $session -ArgumentList $healthJobId -ScriptBlock $healthHarvestScript -ErrorAction Stop
-
-        if (-not $healthRun) {
-          Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Warn' -Detail 'Health Checker job produced no result object; report files may still be present.'
-        }
-        elseif ($healthRun.ExitCode -ne 0) {
-          Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Warn' -Detail "Health Checker exited with code $($healthRun.ExitCode); report files may still be present."
-        }
-        else {
-          Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Completed' -Detail "Report files: $($healthRun.Reports -join '; ')"
-        }
+        Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Completed' -Detail "Report files: $($healthRun.Reports -join '; ')"
       }
     }
-    catch {
-      Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Failed' -Detail $_.Exception.Message
-    }
-    finally {
-      Remove-Item -LiteralPath $localHealthChecker -Force -ErrorAction SilentlyContinue
-    }
+  }
+  catch {
+    Add-OperationResult -Results $healthCheckerEntries -Target 'CSS-Exchange HealthChecker' -Source 'HealthChecker' -Action 'Run' -Status 'Failed' -Detail $_.Exception.Message
+  }
+  finally {
+    Write-Progress -Activity 'CSS Exchange Health Checker' -Completed
+    Remove-Item -LiteralPath $localHealthChecker -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -366,7 +365,7 @@ foreach ($entry in $healthCheckerEntries) {
   $null = $diagnostics.Add($entry)
 }
 
-$failedChecks = @($diagnostics | Where-Object { $_.Status -eq 'Fail' })
+$failedChecks = @($diagnostics | Where-Object { $_.Status -in @('Fail', 'Failed') })
 $warnedChecks = @($diagnostics | Where-Object { $_.Status -eq 'Warn' -or $_.Status -eq 'Unknown' })
 
 $status = 'pass'
