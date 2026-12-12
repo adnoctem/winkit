@@ -244,8 +244,9 @@ Describe 'Outlook archive safety' {
     $script:OutlookArchiveFoldersSkipped = 0
     $script:OutlookArchiveItemsRead = 0
     $script:OutlookArchiveItemsMatched = 0
-    $script:OutlookArchiveProgressTimer = [Diagnostics.Stopwatch]::StartNew()
+    $script:OutlookArchiveProgress = New-OperationProgress -Activity 'Outlook archive'
     Mock Write-Progress { }
+    Mock Write-OperationProgress { }
     $script:Source = New-FakeFolder -Name Inbox -Mail @((New-FakeMail A), (New-FakeMail B))
     $script:Destination = New-FakeFolder -Name Archive
     $namespace = [PSCustomObject]@{}
@@ -288,8 +289,8 @@ Describe 'Outlook archive safety' {
     $script:Source.Items.Count | Should -Be 2
     $script:Destination.Items.Count | Should -Be 0
     @($script:Results | Where-Object Detail -EQ DryRun).Count | Should -Be 2
-    Should -Invoke Write-Progress -ParameterFilter { $Status -eq 'Reading folder contents and applying date filters' }
-    Should -Invoke Write-Progress -ParameterFilter { $Status -eq 'Recording preview results' }
+    Should -Invoke Write-OperationProgress -ParameterFilter { $Status -eq 'Reading folder contents and applying date filters' }
+    Should -Invoke Write-OperationProgress -ParameterFilter { $Status -eq 'Recording preview results' }
   }
 
   It 'includes the whole final day with an exclusive next-day cutoff' {
@@ -630,6 +631,7 @@ Describe 'Outlook store selection and preview' {
     }
     Mock Get-UserInfo { @{ UserName = 'TEST\MailboxUser'; IsAdministrator = $false } }
     Mock Write-Progress { }
+    Mock Write-OperationProgress { }
     Mock Import-Module { }
     Mock Remove-ComObject { }
     Mock Invoke-ComGarbageCollection { }
@@ -2085,7 +2087,7 @@ Describe 'Outlook store selection and preview' {
     $json = Get-Content -LiteralPath $result[0].ReportPath -Raw -Encoding UTF8
     $json | Should -Match '"Results":\s*\[\s*\]'
     ($json | ConvertFrom-Json).Summary.FoldersRead | Should -Be 1
-    Should -Invoke Write-Progress -ParameterFilter { $Completed }
+    Should -Invoke Write-OperationProgress -ParameterFilter { $Completed }
   }
 
   It 'resolves an exact relative report path and creates its parent during WhatIf' {
@@ -2291,7 +2293,7 @@ Describe 'Outlook store selection and preview' {
     $result.ReportPath | Should -BeNullOrEmpty
     $result.Detail | Should -Match 'Report write failed'
     $LASTEXITCODE | Should -Be 1
-    Should -Invoke Write-Progress -ParameterFilter { $Completed }
+    Should -Invoke Write-OperationProgress -ParameterFilter { $Completed }
   }
 
   It 'preserves successful <Mode> records and partial failures in the report' -ForEach @(
@@ -2341,7 +2343,7 @@ Describe 'Outlook store selection and preview' {
     $report.Results[1].Status | Should -Be Failed
     $report.Results[1].Detail | Should -Match 'Disk full'
     $destination.Items.Count | Should -Be 1
-    Should -Invoke Write-Progress -ParameterFilter { $Completed }
+    Should -Invoke Write-OperationProgress -ParameterFilter { $Completed }
   }
 }
 

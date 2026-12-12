@@ -246,7 +246,7 @@ $_mailItemClass = 43
 $_startedAt = Get-Date
 $script:OutlookStateFoldersRead = 0
 $script:OutlookStateItemsRead = 0
-$script:OutlookStateProgressTimer = [Diagnostics.Stopwatch]::StartNew()
+$script:OutlookStateProgress = New-OperationProgress -Activity 'Outlook state' -Id 0 -IntervalMilliseconds 250
 
 function Write-OutlookStateProgress {
   param (
@@ -266,28 +266,8 @@ function Write-OutlookStateProgress {
     $Force
   )
 
-  if (-not $Force -and $script:OutlookStateProgressTimer.ElapsedMilliseconds -lt 250) {
-    return
-  }
-
-  $script:OutlookStateProgressTimer.Restart()
-
-  $_percent = if ($Total -gt 0) {
-    [int]([math]::Min(100, 100 * $Current / $Total))
-  }
-  else {
-    -1
-  }
-
-  $_progress = @{
-    Id               = 0
-    Activity         = 'Outlook state'
-    Status           = $Phase
-    CurrentOperation = "$Folder | $Current / $Total | Read: $script:OutlookStateItemsRead"
-    PercentComplete  = $_percent
-  }
-
-  Write-Progress @_progress
+  $operation = "$Folder | $Current / $Total | Read: $script:OutlookStateItemsRead"
+  Write-OperationProgress -Context $script:OutlookStateProgress -Status $Phase -CurrentOperation $operation -Current $Current -Total $Total -Force:$Force
 }
 
 function Get-OutlookStateSourceInfo {
@@ -888,7 +868,7 @@ try {
   }
 }
 finally {
-  Write-Progress -Id 0 -Activity 'Outlook state' -Completed
+  Write-OperationProgress -Context $script:OutlookStateProgress -Completed
 
   if ($_sourceStoreContext) {
     try {

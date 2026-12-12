@@ -296,7 +296,7 @@ $script:OutlookArchiveFoldersRead = 0
 $script:OutlookArchiveFoldersSkipped = 0
 $script:OutlookArchiveItemsRead = 0
 $script:OutlookArchiveItemsMatched = 0
-$script:OutlookArchiveProgressTimer = [Diagnostics.Stopwatch]::StartNew()
+$script:OutlookArchiveProgress = New-OperationProgress -Activity 'Outlook archive' -Id 0 -IntervalMilliseconds 200
 $_startedAt = Get-Date
 
 function Write-OutlookArchiveProgress {
@@ -317,28 +317,8 @@ function Write-OutlookArchiveProgress {
     $Force
   )
 
-  # Avoid repainting conhost for every COM item in a large folder.
-  if (-not $Force -and $script:OutlookArchiveProgressTimer.ElapsedMilliseconds -lt 200) {
-    return
-  }
-
-  $script:OutlookArchiveProgressTimer.Restart()
-  $_percent = if ($Total -gt 0) {
-    [int][math]::Min(100, (100.0 * $Current / $Total))
-  }
-  else {
-    -1
-  }
-
-  $_progress = @{
-    Id               = 0
-    Activity         = 'Outlook archive'
-    Status           = $Phase
-    CurrentOperation = "$Folder | $Current / $Total | Read: $script:OutlookArchiveItemsRead | Matched: $script:OutlookArchiveItemsMatched"
-    PercentComplete  = $_percent
-  }
-
-  Write-Progress @_progress
+  $operation = "$Folder | $Current / $Total | Read: $script:OutlookArchiveItemsRead | Matched: $script:OutlookArchiveItemsMatched"
+  Write-OperationProgress -Context $script:OutlookArchiveProgress -Status $Phase -CurrentOperation $operation -Current $Current -Total $Total -Force:$Force
 }
 
 function Test-OutlookItemInRange {
@@ -1170,7 +1150,7 @@ catch {
   Write-Warning $_failureDetail
 }
 finally {
-  Write-Progress -Id 0 -Activity 'Outlook archive' -Completed
+  Write-OperationProgress -Context $script:OutlookArchiveProgress -Completed
   if ($DetachWhenDone -and $_archiveOwned -and $_context -and $_archiveRoot) {
     try {
       $_context.Namespace.RemoveStore($_archiveRoot)
@@ -1260,6 +1240,7 @@ try {
     throw 'The report file could not be opened. No archive work was started.'
   }
 
+  $script:OutlookArchiveProgress = New-OperationProgress -Activity 'Outlook archive' -Id 0 -IntervalMilliseconds 200
   Write-OutlookArchiveProgress -Phase 'Writing JSON report' -Folder $_reportPath -Force
   # Sort a presentation copy only. Ordinal keeps ties stable on PowerShell 5.1.
   $_reportRows = for ($_ordinal = 0; $_ordinal -lt $_results.Count; $_ordinal++) {
@@ -1358,7 +1339,7 @@ finally {
     $_reportStream.Dispose()
   }
 
-  Write-Progress -Id 0 -Activity 'Outlook archive' -Completed
+  Write-OperationProgress -Context $script:OutlookArchiveProgress -Completed
 }
 
 # Reading items while matching none is almost always a wrong date window,
