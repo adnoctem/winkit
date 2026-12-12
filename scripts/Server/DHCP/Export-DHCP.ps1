@@ -1,59 +1,98 @@
-﻿#Requires -Version 2.0
-#Requires -Module ActiveDirectory
+﻿#Requires -Version 5.1
 #Requires -RunAsAdministrator
+#Requires -Modules DhcpServer
+#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.0' }
 
 <#
 .SYNOPSIS
-  Exports the current DHCP server configuration to a specified XML file.
-
+  Exports DHCP configuration to an XML file.
 .DESCRIPTION
-  This script connects to the DHCP server and retrieves its configuration, exporting it to an XML file. It allows for filtering options to include specific DHCP scopes and can handle large datasets efficiently.
-
+  Includes all scopes by default. Supply ScopeId to select individual IPv4 scopes.
 .PARAMETER OutputPath
-  The full path to the XML file where the exported DHCP configuration will be saved.
-
+  Destination XML file on the computer running this script.
+.PARAMETER ScopeId
+  Optional IPv4 scope IDs. The alias Scope is also accepted.
+.PARAMETER ComputerName
+  Target DHCP server. Defaults to the local computer.
+.PARAMETER Leases
+  Include DHCP lease data.
+.PARAMETER Force
+  Allow replacement of an existing output file.
+.PARAMETER DryRun
+  Preview the operation.
+.PARAMETER PassThru
+  Return an operation result.
 .EXAMPLE
-  PS> ./Export-DHCP.ps1 -OutputPath 'C:\Exports\DHCPConfig.xml'
-  This command exports the current DHCP server configuration to the specified XML file.
-
-.EXAMPLE
-  PS> ./Export-DHCP.ps1 -OutputPath 'C:\Exports\DHCPConfig.xml' -Scope '192.168.1.0'
-  This command exports the DHCP configuration for the specified scope to the XML file.
-
-.LINK
-  https://github.com/adnoctem/winkit
-
+  .\Export-DHCP.ps1 -OutputPath C:\Exports\dhcp.xml
 .NOTES
   Author: MVProwess <info@mvprowess.com>
   License: MIT
+  Server Core: Supported with the DHCP Server tools.
+  SYSTEM: Requires access to the target DHCP server and files.
 #>
 
-# Parameters
+[CmdletBinding(SupportsShouldProcess = $true)]
 param (
-  [Parameter(
-    Position = 0,
-    Mandatory = $true,
-    HelpMessage = "The output file path for the exported XML."
-  )]
-  [string]$OutputPath,
+  [Parameter(Mandatory = $true, Position = 0)]
+  [ValidateNotNullOrEmpty()]
+  [string]
+  $OutputPath,
 
-  [Parameter(
-    Position = 1,
-    Mandatory = $false,
-    HelpMessage = "The DHCP scope to export."
-  )]
-  [string]$Scope = '192.168.1.0',
+  [Parameter(Position = 1)]
+  [Alias('Scope')]
+  [ipaddress[]]
+  $ScopeId,
 
-  [Parameter(
-    Position = 2,
-    Mandatory = $false,
-    HelpMessage = "The hostname of the DHCP server."
-  )]
-  [string]$ComputerName
+  [Parameter(Position = 2)]
+  [string]
+  $ComputerName,
+
+  [switch]
+  $Force,
+
+  [switch]
+  $Leases,
+
+  [switch]
+  $DryRun,
+
+  [switch]
+  $PassThru
 )
 
-if (Test-Path -Path $OutputPath -PathType Leaf) {
-  throw("OutputPath is a file. Please provide a directory path.")
+Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.0 -Force
+
+if ($DryRun) {
+  $WhatIfPreference = $true
+}
+if (Test-Path -LiteralPath $OutputPath -PathType Container) {
+  throw "OutputPath must name an XML file: $OutputPath"
+}
+if (-not $Force -and (Test-Path -LiteralPath $OutputPath)) {
+  throw "File already exists. Supply -Force to replace it: $OutputPath"
 }
 
-Export-DhcpServer -ComputerName $ComputerName -ScopeId $Scope -File $OutputPath -Force
+$server = if ($ComputerName) { $ComputerName } else { $env:COMPUTERNAME }
+$scopeLabel = if ($ScopeId) { $ScopeId -join ', ' } else { 'all scopes' }
+$parameters = @{
+  File        = $OutputPath
+  Leases      = $Leases
+  ErrorAction = 'Stop'
+  Force       = $Force
+}
+if ($ComputerName) {
+  $parameters.ComputerName = $ComputerName
+}
+if ($ScopeId) {
+  $parameters.ScopeId = $ScopeId
+}
+
+$status = 'Skipped'
+if ($PSCmdlet.ShouldProcess($OutputPath, "Export $scopeLabel from $server")) {
+  Export-DhcpServer @parameters
+  $status = 'Completed'
+  Write-Log -Message "Export completed for $server ($scopeLabel)." -Color Green
+}
+if ($PassThru -or $DryRun) {
+  New-OperationResult -Target $server -Source 'DHCP' -Action 'Export' -Status $status -Detail $OutputPath
+}
