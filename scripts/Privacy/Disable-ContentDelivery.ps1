@@ -333,115 +333,121 @@ $contentDeliverySettings = @(
   }
 )
 
-if ($ExportState) {
-  if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportState.' -Color Red; exit 1 }
-  if ($ExportTemplate) { Write-Log -Message '-ExportTemplate cannot be combined with -ExportState.' -Color Red; exit 1 }
-  if ($Undo) { Write-Log -Message '-Undo cannot be combined with -ExportState.' -Color Red; exit 1 }
-  $_currentState = Export-RegistrySettingState -Settings $contentDeliverySettings
-  if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
-    $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
-    $_currentState | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
-    Write-Log -Message "Current content delivery settings exported to: $_exportPath" -Color Green
-  }
-  else { $_currentState | ConvertTo-FormattedJson -Depth 3 }
-  exit 0
+$mountedHere = $false
+if ($WhatIfPreference -and -not $ExportTemplate) {
+  $DryRun = $true
 }
 
-if ($ExportTemplate) {
-  if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportTemplate.' -Color Red; exit 1 }
-  if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
-    $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
-    $contentDeliverySettings | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
-    Write-Log -Message "Default Content Delivery settings exported to: $_exportPath" -Color Green
-  }
-  else {
-    $contentDeliverySettings | ConvertTo-FormattedJson -Depth 3
-  }
-  exit 0
-}
-
-if ($PSBoundParameters.ContainsKey('Config')) {
-  if ([string]::IsNullOrWhiteSpace($Config)) {
-    Write-Log -Message '-Config requires a path to a JSON file.' -Color Red
-    exit 1
-  }
-  $_configPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Config)
-  if (-not (Test-Path -LiteralPath $_configPath)) {
-    Write-Log -Message "Config file not found: '$_configPath'" -Color Red
-    exit 1
-  }
-  try {
-    $_overrides = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $_configPath -Raw -ErrorAction Stop) -ErrorAction Stop
-    if ($_overrides -isnot [array]) { $_overrides = @($_overrides) }
-  }
-  catch {
-    Write-Log -Message "Failed to parse config file '$_configPath': $_" -Color Red
-    exit 1
-  }
-  Write-Log -Message "Merging config: $_configPath`n" -Color Yellow
-  Merge-ObjectArrays -Base $contentDeliverySettings -Overrides $_overrides
-  Write-Log -Message "  -> $($_overrides.Count) override(s) processed`n" -Color Gray
-}
-
-if ($SysPrep) {
-  $_whatIfBackup = $WhatIfPreference
-  $WhatIfPreference = $false
-  $mountResult = Mount-DefaultUserHive
-  $WhatIfPreference = $_whatIfBackup
-  if (-not $mountResult) {
-    Write-Log -Message 'Failed to mount the default user hive.' -Color Red
-    exit 1
-  }
-}
-
-$targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
-$anyChanges = $false
-
-foreach ($entry in $contentDeliverySettings) {
-  $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
-  if (($Undo -and $null -eq $entry.Default) -or ((-not $Undo) -and $null -eq $entry.Preferred)) {
-    Write-Log -Message "$targetLabel Content Delivery setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
-      continue
+try {
+  if ($SysPrep -and -not $WhatIfPreference -and -not $ExportTemplate) {
+    if (-not $PSCmdlet.ShouldProcess('Default user profile', 'Load hive for registry settings')) {
+      return
     }
-    $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
-  }
-  else {
-    Write-Log -Message "$targetLabel Content Delivery setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
-    if ($DryRun) {
-      Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
-      continue
+
+    $mountedHere = Mount-DefaultUserHive -Confirm:$false -ErrorAction Stop
+    if (-not $mountedHere) {
+      throw 'Could not mount the default user hive.'
     }
-    $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
   }
 
-  if ($result) {
-    Write-Log -Message "  -> $($result.Status)" -Color Gray
-    if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true }
+  if ($ExportState) {
+    if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportState.' -Color Red; exit 1 }
+    if ($ExportTemplate) { Write-Log -Message '-ExportTemplate cannot be combined with -ExportState.' -Color Red; exit 1 }
+    if ($Undo) { Write-Log -Message '-Undo cannot be combined with -ExportState.' -Color Red; exit 1 }
+    $_currentState = Export-RegistrySettingState -Settings $contentDeliverySettings
+    if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
+      $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
+      $_currentState | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
+      Write-Log -Message "Current content delivery settings exported to: $_exportPath" -Color Green
+    }
+    else { $_currentState | ConvertTo-FormattedJson -Depth 3 }
+    exit 0
+  }
+
+  if ($ExportTemplate) {
+    if ($DryRun) { Write-Log -Message '-DryRun cannot be combined with -ExportTemplate.' -Color Red; exit 1 }
+    if ($PSBoundParameters.ContainsKey('ExportPath') -and -not [string]::IsNullOrWhiteSpace($ExportPath)) {
+      $_exportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ExportPath)
+      $contentDeliverySettings | ConvertTo-FormattedJson -Depth 3 | Out-File -FilePath $_exportPath -Encoding utf8
+      Write-Log -Message "Default Content Delivery settings exported to: $_exportPath" -Color Green
+    }
+    else {
+      $contentDeliverySettings | ConvertTo-FormattedJson -Depth 3
+    }
+    exit 0
+  }
+
+  if ($PSBoundParameters.ContainsKey('Config')) {
+    if ([string]::IsNullOrWhiteSpace($Config)) {
+      Write-Log -Message '-Config requires a path to a JSON file.' -Color Red
+      exit 1
+    }
+    $_configPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Config)
+    if (-not (Test-Path -LiteralPath $_configPath)) {
+      Write-Log -Message "Config file not found: '$_configPath'" -Color Red
+      exit 1
+    }
+    try {
+      $_overrides = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $_configPath -Raw -ErrorAction Stop) -ErrorAction Stop
+      if ($_overrides -isnot [array]) { $_overrides = @($_overrides) }
+    }
+    catch {
+      Write-Log -Message "Failed to parse config file '$_configPath': $_" -Color Red
+      exit 1
+    }
+    Write-Log -Message "Merging config: $_configPath`n" -Color Yellow
+    Merge-ObjectArrays -Base $contentDeliverySettings -Overrides $_overrides
+    Write-Log -Message "  -> $($_overrides.Count) override(s) processed`n" -Color Gray
+  }
+
+  $targetLabel = if ($Undo) { 'Removing' } else { 'Applying' }
+  $anyChanges = $false
+
+  foreach ($entry in $contentDeliverySettings) {
+    $targetValue = if ($Undo) { $entry.Default } else { $entry.Preferred }
+    if (($Undo -and $null -eq $entry.Default) -or ((-not $Undo) -and $null -eq $entry.Preferred)) {
+      Write-Log -Message "$targetLabel Content Delivery setting: Remove '$($entry.Name)' - $($entry.Description)" -Color Yellow
+      if ($DryRun) {
+        Write-Log -Message "  -> Would remove $($entry.Path)\$($entry.Name)" -Color Gray
+        continue
+      }
+      $result = Remove-RegistryValue -Path $entry.Path -Name $entry.Name
+    }
+    else {
+      Write-Log -Message "$targetLabel Content Delivery setting: $($entry.Name) = '$targetValue' - $($entry.Description)" -Color Yellow
+      if ($DryRun) {
+        Write-Log -Message "  -> Would set $($entry.Path)\$($entry.Name) = '$targetValue' ($($entry.Type))" -Color Gray
+        continue
+      }
+      $result = Set-RegistryValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type
+    }
+
+    if ($result) {
+      Write-Log -Message "  -> $($result.Status)" -Color Gray
+      if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true }
+    }
+    else {
+      Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
+    }
+  }
+
+  if ($DryRun) {
+    Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow
+  }
+  elseif ($anyChanges) {
+    Write-Log -Message "`nContent Delivery settings have been processed." -Color Green
   }
   else {
-    Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
+    Write-Log -Message "`nAll registry values were already at the desired target - nothing to do." -Color Green
+  }
+  $_operationResults = @(ConvertTo-RegistrySettingResult -Settings $contentDeliverySettings -Undo:$Undo -DryRun:$DryRun)
+}
+finally {
+  if ($mountedHere) {
+    Dismount-DefaultUserHive -Confirm:$false -ErrorAction Stop
   }
 }
 
-if ($SysPrep) {
-  $_whatIfBackup = $WhatIfPreference
-  $WhatIfPreference = $false
-  Dismount-DefaultUserHive
-  $WhatIfPreference = $_whatIfBackup
-}
-
-if ($DryRun) {
-  Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow
-}
-elseif ($anyChanges) {
-  Write-Log -Message "`nContent Delivery settings have been processed." -Color Green
-}
-else {
-  Write-Log -Message "`nAll registry values were already at the desired target - nothing to do." -Color Green
-}
-$_operationResults = @(ConvertTo-RegistrySettingResult -Settings $contentDeliverySettings -Undo:$Undo -DryRun:$DryRun)
 $_operationLog = Write-OperationResultLog -Results $_operationResults -ScriptName 'Disable-ContentDelivery' -Name 'winkit'
 if ($_operationLog) {
   Write-Log -Message "Operation log: $_operationLog" -Color Gray
