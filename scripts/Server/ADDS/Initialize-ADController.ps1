@@ -750,15 +750,26 @@ function Invoke-RebootTarget {
 
   try {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Reboot' -Status 'Completed' -Detail 'Restarting target and waiting for WinRM (up to 15 minutes).'
-    Restart-Computer -ComputerName $Server -Credential $DomainCredential -Force -ErrorAction Stop
+    # Before the first DC boot, the working account is still the one used for promotion.
+    $previousBoot = Invoke-Command -ComputerName $Server -Credential $Credential -ErrorAction Stop -ScriptBlock {
+      $bootTime = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+      & (Join-Path $env:SystemRoot 'System32\shutdown.exe') /r /t 5 /f
+      if ($LASTEXITCODE -ne 0) {
+        throw "The guest could not schedule its restart (shutdown exit code $LASTEXITCODE)."
+      }
+
+      $bootTime.ToUniversalTime().Ticks
+    }
 
     $rebootStartedAt = Get-Date
     $rebootDeadline = $rebootStartedAt.AddSeconds(900)
     $winrmBack = $false
     while (-not $winrmBack -and (Get-Date) -lt $rebootDeadline) {
       try {
-        $null = Invoke-Command -ComputerName $Server -Credential $DomainCredential -ScriptBlock { $true } -ErrorAction Stop
-        $winrmBack = $true
+        $currentBoot = Invoke-Command -ComputerName $Server -Credential $DomainCredential -ErrorAction Stop -ScriptBlock {
+          (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks
+        }
+        $winrmBack = $currentBoot -ne $previousBoot
       }
       catch {
         $winrmBack = $false
