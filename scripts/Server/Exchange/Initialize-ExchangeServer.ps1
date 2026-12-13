@@ -1325,58 +1325,66 @@ function Invoke-PreparePhase {
 
   try {
     $readDirectory = {
-      param($requestedDomain)
-
-      $domain = [DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
-      try {
-        $forest = $domain.Forest
-        try {
-          if ($requestedDomain -notin $forest.Domains.Name) {
-            throw "The requested domain '$requestedDomain' is outside the preparation computer's forest '$($forest.Name)'."
-          }
-        }
-        finally {
-          $forest.Dispose()
-        }
-        $dnsName = $domain.Name
-      }
-      finally {
-        $domain.Dispose()
+      $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+      if (-not $computer.PartOfDomain) {
+        throw 'The preparation computer must be a domain member.'
       }
 
       # Query the configuration partition with Setup's identity before changing the forest.
       $auth = [DirectoryServices.AuthenticationTypes]'Secure, Signing, Sealing'
-      $root = [DirectoryServices.DirectoryEntry]::new("LDAP://$dnsName/RootDSE")
+      $root = [DirectoryServices.DirectoryEntry]::new("LDAP://$($computer.Domain)/RootDSE")
       try {
-        $root.AuthenticationType = $auth
-        $config = $root.Properties['configurationNamingContext'].Value
-        $controller = $root.Properties['dnsHostName'].Value
+        $root.psbase.AuthenticationType = $auth
+        $root.psbase.RefreshCache([string[]]@('configurationNamingContext', 'dnsHostName'))
+        $config = $root.psbase.Properties['configurationNamingContext'].Value
+        $controller = $root.psbase.Properties['dnsHostName'].Value
       }
       finally {
-        $root.Dispose()
+        $root.psbase.Dispose()
       }
       if (-not $config -or -not $controller) {
         throw 'The domain controller did not return its configuration naming context.'
       }
 
-      $services = [DirectoryServices.DirectoryEntry]::new("LDAP://$controller/CN=Services,$config")
-      $services.AuthenticationType = $auth
-      $search = [DirectoryServices.DirectorySearcher]::new($services, '(objectClass=msExchOrganizationContainer)', [string[]]@('name'))
+      $configuration = [DirectoryServices.DirectoryEntry]::new("LDAP://$controller/$config")
+      $configuration.psbase.AuthenticationType = $auth
+      $search = [DirectoryServices.DirectorySearcher]::new($configuration)
       try {
+        # Both bits identify an in-forest domain partition. Application partitions also have DNS names.
+        $search.Filter = '(&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=3)(!(enabled=FALSE)))'
+        $null = $search.PropertiesToLoad.Add('dnsRoot')
+        $search.PageSize = 100
+        $partitions = $search.FindAll()
+        try {
+          $domains = @(foreach ($partition in $partitions) {
+              $partition.Properties['dnsroot']
+            })
+        }
+        finally {
+          $partitions.Dispose()
+        }
+
+        $search.Filter = '(objectClass=msExchOrganizationContainer)'
+        $search.PropertiesToLoad.Clear()
+        $null = $search.PropertiesToLoad.Add('name')
         $org = $search.FindOne()
         [pscustomobject]@{
           Controller   = $controller
+          Domains      = $domains
           Organization = if ($org) { [string]$org.Properties['name'][0] }
         }
       }
       finally {
         $search.Dispose()
-        $services.Dispose()
+        $configuration.psbase.Dispose()
       }
     }
-    $directory = Invoke-Command -Session $session -ArgumentList $DomainName -ScriptBlock $readDirectory -ErrorAction Stop
+    $directory = Invoke-Command -Session $session -ScriptBlock $readDirectory -ErrorAction Stop
     if (-not $directory.Controller) {
       throw 'The preparation session returned no directory result.'
+    }
+    if (-not $directory.Domains) {
+      throw 'The domain controller returned no readable domain partitions.'
     }
     Add-OperationResult -Results $diagnostics -Target 'DirectoryAuthentication' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Completed' -Detail "Read the Exchange configuration on $($directory.Controller) using the preparation session identity."
   }
@@ -1384,6 +1392,13 @@ function Invoke-PreparePhase {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     $detail = "The preparation session could not read the target forest. $(Get-RedactedError $_) Run -LocalPrepare from an elevated domain sign-in on the preparation computer, or select an AD-capable WinRM endpoint with -PreparationConfigurationName."
     Add-OperationResult -Results $diagnostics -Target 'DirectoryAuthentication' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Failed' -Detail $detail
+    return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
+  }
+
+  if ($DomainName -notin $directory.Domains) {
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    $detail = "The requested domain '$DomainName' is absent from the domain partitions on '$($directory.Controller)'."
+    Add-OperationResult -Results $diagnostics -Target 'DomainName' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Failed' -Detail $detail
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
   }
 

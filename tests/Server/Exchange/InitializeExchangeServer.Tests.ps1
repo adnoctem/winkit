@@ -103,7 +103,12 @@ Describe 'Exchange setup profiles' {
     $script:ConfirmSchemaExtension = $true
     $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
     Mock Install-ExchangeFeature { @{ Success = $true; RebootRequired = $true } }
-    Mock Invoke-Command -RemoveParameterType Session { @{ Controller = 'dc.winkit.test' } }
+    Mock Invoke-Command -RemoveParameterType Session {
+      @{
+        Controller = 'dc.winkit.test'
+        Domains    = @('winkit.test')
+      }
+    }
 
     $result = Invoke-PreparePhase
 
@@ -134,10 +139,40 @@ Describe 'Exchange setup profiles' {
       Should -Invoke Remove-PSSession -Exactly -Times 1
     }
 
-    It 'checks the existing organization before invoking Setup' {
-      Mock Invoke-Command -RemoveParameterType Session { @{ Controller = 'dc.winkit.test'; Organization = 'DifferentOrg' } }
+    It 'distinguishes an unreadable domain list from a verified foreign domain' -TestCases @(
+      @{ domains = @(); expectedError = 'no readable domain partitions' }
+      @{ domains = @('other.test'); expectedError = 'is absent from the domain partitions' }
+    ) {
+      param($domains, $expectedError)
 
-      (Invoke-PreparePhase).success | Should -BeFalse
+      $script:directoryDomains = $domains
+      Mock Invoke-Command -RemoveParameterType Session {
+        @{
+          Controller = 'dc.winkit.test'
+          Domains    = $script:directoryDomains
+        }
+      }
+
+      $result = Invoke-PreparePhase
+
+      $result.success | Should -BeFalse
+      $result.error | Should -Match $expectedError
+      Should -Invoke Install-ExchangeFeature -Exactly -Times 0
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+    }
+
+    It 'checks the existing organization before invoking Setup' {
+      Mock Invoke-Command -RemoveParameterType Session {
+        @{
+          Controller   = 'dc.winkit.test'
+          Domains      = @('winkit.test')
+          Organization = 'DifferentOrg'
+        }
+      }
+
+      $result = Invoke-PreparePhase
+      $result.success | Should -BeFalse
+      $result.error | Should -Match 'DifferentOrg'
 
       Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
     }
@@ -147,7 +182,13 @@ Describe 'Exchange setup profiles' {
       @{ case = 'previously prepared'; existing = 'WinkitLab'; includeName = $false }
     ) {
       $script:existingOrg = $existing
-      Mock Invoke-Command -RemoveParameterType Session { @{ Controller = 'dc.winkit.test'; Organization = $script:existingOrg } }
+      Mock Invoke-Command -RemoveParameterType Session {
+        @{
+          Controller   = 'dc.winkit.test'
+          Domains      = @('root.test', 'winkit.test')
+          Organization = $script:existingOrg
+        }
+      }
       $script:LocalPrepare = $true
 
       (Invoke-PreparePhase).success | Should -BeTrue
@@ -226,7 +267,7 @@ Describe 'Exchange setup profiles' {
       $result = Invoke-VerifyPhase
 
       $result.success | Should -BeTrue
-      ($result.diagnostics | Where-Object Target -eq 'MailboxDatabases').Detail | Should -Be '1 of 1 databases mounted.'
+      ($result.diagnostics | Where-Object Target -EQ 'MailboxDatabases').Detail | Should -Be '1 of 1 databases mounted.'
       Should -Invoke New-PSSession -Exactly -Times 1 -ParameterFilter {
         $ConfigurationName -eq 'Microsoft.Exchange' -and $Authentication -eq 'Kerberos' -and
         $ConnectionUri[0].Host -eq 'ex01.winkit.test' -and $Credential -eq $script:Credential
@@ -243,7 +284,7 @@ Describe 'Exchange setup profiles' {
 
       $result.success | Should -BeFalse
       $result.error | Should -Match 'Get-MailboxDatabase: Database RPC unavailable'
-      ($result.diagnostics | Where-Object Target -eq 'ExchangeManagementShell').Status | Should -Be 'Completed'
+      ($result.diagnostics | Where-Object Target -EQ 'ExchangeManagementShell').Status | Should -Be 'Completed'
       Should -Invoke Remove-PSSession -Exactly -Times 2
     }
 
@@ -265,8 +306,8 @@ Describe 'Exchange setup profiles' {
       $result = Invoke-VerifyPhase
 
       $result.success | Should -BeFalse
-      ($result.diagnostics | Where-Object Target -eq 'MSExchangeTransport').Status | Should -Be 'Failed'
-      ($result.diagnostics | Where-Object Target -eq 'MailboxDatabases').Status | Should -Be 'Warn'
+      ($result.diagnostics | Where-Object Target -EQ 'MSExchangeTransport').Status | Should -Be 'Failed'
+      ($result.diagnostics | Where-Object Target -EQ 'MailboxDatabases').Status | Should -Be 'Warn'
     }
 
     It 'checks Management Tools without connecting to a Mailbox endpoint' {
@@ -318,7 +359,7 @@ Describe 'Exchange setup profiles' {
       $result = Invoke-ValidatePhase
 
       $result.success | Should -BeTrue
-      ($result.diagnostics | Where-Object Target -eq 'ForestFunctionalLevel').Status | Should -Be 'Completed'
+      ($result.diagnostics | Where-Object Target -EQ 'ForestFunctionalLevel').Status | Should -Be 'Completed'
       Should -Invoke Test-MediaReachable -Exactly -Times 1
     }
 
@@ -338,7 +379,7 @@ Describe 'Exchange setup profiles' {
 
       $result.success | Should -BeFalse
       $result.error | Should -Match $message
-      ($result.diagnostics | Where-Object Target -eq 'ForestFunctionalLevel').Status | Should -Be 'Failed'
+      ($result.diagnostics | Where-Object Target -EQ 'ForestFunctionalLevel').Status | Should -Be 'Failed'
       Should -Invoke Test-MediaReachable -Exactly -Times 0
       Should -Invoke Remove-PSSession -Exactly -Times 1
     }
