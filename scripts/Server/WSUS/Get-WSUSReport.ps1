@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 #Requires -Module UpdateServices
-#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.2' }
+#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.3' }
 
 <#
 .SYNOPSIS
@@ -79,7 +79,7 @@ param (
   $OutputPath
 )
 
-Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force
+Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
 
 Write-Log -Message "Querying WSUS server $(if ($ServerName) { $ServerName } else { 'localhost' }) for $Classification updates with status $Status..." -Color Cyan
 

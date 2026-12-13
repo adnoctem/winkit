@@ -5,7 +5,7 @@
 param ()
 
 BeforeAll {
-  Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force
+  Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
   $script:CheckpointScript = Join-Path $PSScriptRoot '../../scripts/Office/Checkpoint-Outlook.ps1'
 }
 

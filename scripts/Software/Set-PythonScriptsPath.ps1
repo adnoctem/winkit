@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.2' }
+#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.3' }
 
 <#
 .SYNOPSIS
@@ -59,7 +59,7 @@ param (
   [switch]$PassThru
 )
 
-Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.2 -Force
+Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
 
 # -----------------------------------------------------------------------------
 
