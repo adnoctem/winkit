@@ -275,7 +275,7 @@ $_packageGroups = @{
 $_results = New-Object System.Collections.ArrayList
 $_useDetailedPackageConfirm = $PSBoundParameters.ContainsKey('Confirm') -and [bool]$PSBoundParameters['Confirm']
 $_wingetAgreementArguments = @('--accept-source-agreements')
-$_wingetUninstallArguments = @('--silent', '--accept-source-agreements', '--accept-package-agreements', '--force')
+$_wingetUninstallArguments = @('--silent', '--accept-source-agreements', '--force')
 
 function Test-BloatwarePattern {
   param (
@@ -533,6 +533,12 @@ function Invoke-BloatwareWinGetRemove {
   $_listArguments = @('list', '--id', $Id, '--exact') + $_wingetAgreementArguments
   $_list = & $_winget.Source @_listArguments 2>&1
   $_listExitCode = $LASTEXITCODE
+  # APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND is a successful absence check.
+  if ($_listExitCode -eq -1978335212) {
+    Add-OperationResult -Results $Results -Target $Id -Source 'WinGet' -Action 'Uninstall' -Status 'Skipped' -Detail 'NoMatch'
+    return
+  }
+
   if ($_listExitCode -ne 0) {
     $_detail = ($_list | Out-String).Trim()
     if ([string]::IsNullOrWhiteSpace($_detail)) {
@@ -621,7 +627,16 @@ function Invoke-CopilotArpFallback {
 
   try {
     $_process = Start-Process -FilePath $_file -ArgumentList $_args -Wait -PassThru -ErrorAction Stop
-    Add-OperationResult -Results $Results -Target $_program.DisplayName -Source 'Win32Program' -Action 'UninstallFallback' -Status "ExitCode:$($_process.ExitCode)" -Detail 'ARP uninstall command executed.'
+    $_remaining = Find-Win32Program -RegistryPath 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Copilot'
+    if ($null -eq $_remaining) {
+      Add-OperationResult -Results $Results -Target $_program.DisplayName -Source 'Win32Program' -Action 'UninstallFallback' -Status 'Removed' -Detail "ARP entry removed (exit $($_process.ExitCode))."
+    }
+    elseif ($_process.ExitCode -in @(1641, 3010)) {
+      Add-OperationResult -Results $Results -Target $_program.DisplayName -Source 'Win32Program' -Action 'UninstallFallback' -Status 'PendingReboot' -Detail "Uninstaller requested a restart (exit $($_process.ExitCode))."
+    }
+    else {
+      Add-OperationResult -Results $Results -Target $_program.DisplayName -Source 'Win32Program' -Action 'UninstallFallback' -Status 'Failed' -Detail "ARP entry still present after uninstall (exit $($_process.ExitCode))."
+    }
   }
   catch {
     Add-OperationResult -Results $Results -Target $_program.DisplayName -Source 'Win32Program' -Action 'UninstallFallback' -Status 'Failed' -Detail $_.Exception.Message
