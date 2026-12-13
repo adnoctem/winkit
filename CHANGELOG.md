@@ -1,3 +1,14 @@
+## [3.5.5](https://github.com/adnoctem/winkit/compare/v3.5.4...v3.5.5) (2026-12-13)
+
+### Bug Fixes
+
+* **config:** pin winkit to published Substrate 0.5.3 ([58de575](https://github.com/adnoctem/winkit/commit/58de5754e6ca53d3184efe629c058a2bdd1e9c4a))
+* **scripts:** match the LinkedIn package in default app cleanup ([13a55d5](https://github.com/adnoctem/winkit/commit/13a55d5d07ab7c38cd8bafae3a5abbce28d2eb3a))
+* **scripts:** propagate child operation failures in the optimizer ([841c84f](https://github.com/adnoctem/winkit/commit/841c84f664c05e1ff9f0abf15bbf8f67b4d7f3d6))
+* **scripts:** refresh desktop widgets after taskbar policy changes ([777d164](https://github.com/adnoctem/winkit/commit/777d1645ce8268dbb027cde3e6c701de5619955b))
+* **scripts:** skip unconfigured browser policies during audit ([60219b2](https://github.com/adnoctem/winkit/commit/60219b2aec1e11f236e4fcbe0c23d237e49d4fda))
+* **scripts:** verify Copilot uninstall outcomes ([8ea5d86](https://github.com/adnoctem/winkit/commit/8ea5d8647daa532c937af429d3905a65b3e0773a))
+
 ## [3.5.4](https://github.com/adnoctem/winkit/compare/v3.5.3...v3.5.4) (2026-12-12)
 
 ### Bug Fixes
