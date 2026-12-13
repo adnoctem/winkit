@@ -9,5 +9,5 @@ extend-ignore-re = ['/fo\b', 'ist ein Verarbeitungsfehler aufgetreten']
 [default.extend-identifiers]
 MAK = "MAK"
 mak = "mak"
-# Published Windows package identifier for LinkedIn.
+# Preserve the vendor spelling in Windows package identifiers.
 LinkedInforWindows = "LinkedInforWindows"
