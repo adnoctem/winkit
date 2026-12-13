@@ -9,7 +9,9 @@
   Applies a curated taskbar profile using winkit registry helpers. The exported
   JSON profile represents each registry value once, including mutually exclusive
   modes such as search display, taskbar icon-only combining, and multi-monitor
-  behavior.
+  behavior. The Desktop optimizer disables the Windows 11 Widgets weather button.
+  The script notifies the signed-in desktop when this policy changes. If weather
+  is still visible, sign out and back in to refresh the taskbar.
   Use -Undo to restore known Windows defaults or remove values where the source
   material only provided delete-on-undo behavior. Build-gated settings are
   skipped automatically on unsupported Windows releases.
@@ -214,7 +216,7 @@ $taskbarSettings = @(
     Default     = $null
     Type        = 'DWord'
     Group       = 'Buttons'
-    Description = 'Disable Widgets / News and Interests policy.'
+    Description = 'Disable the Windows 11 Widgets board and its taskbar weather entry point.'
   }
   @{
     Path        = "$advancedKey\TaskbarDeveloperSettings"
@@ -354,6 +356,7 @@ try {
 
   $targetLabel = if ($Undo) { 'Restoring' } else { 'Applying' }
   $anyChanges = $false
+  $widgetsPolicyChanged = $false
 
   $settingProgress = New-OperationProgress -Activity 'Taskbar settings' -Id 21
   $settingIndex = 0
@@ -382,7 +385,12 @@ try {
 
       if ($result) {
         Write-Verbose "$($entry.Name): $($result.Status)"
-        if ($result.Status -in @('Created', 'Updated', 'Removed')) { $anyChanges = $true }
+        if ($result.Status -in @('Created', 'Updated', 'Removed')) {
+          $anyChanges = $true
+          if ($entry.Path -eq $widgetsDshKey -and $entry.Name -eq 'AllowNewsAndInterests') {
+            $widgetsPolicyChanged = $true
+          }
+        }
       }
       else {
         Write-Log -Message "  -> FAILED - could not process '$($entry.Name)'" -Color Red
@@ -391,6 +399,31 @@ try {
   }
   finally {
     Write-OperationProgress -Context $settingProgress -Completed
+  }
+
+  if ($widgetsPolicyChanged -and $currentBuild -ge 22000 -and -not $Instant -and -not $SysPrep -and [Environment]::UserInteractive) {
+    try {
+      if (-not ('Winkit.TaskbarPolicyNotification' -as [type])) {
+        Add-Type -Namespace Winkit -Name TaskbarPolicyNotification -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr window, uint message, System.UIntPtr wParam, string area,
+    uint flags, uint timeout, out System.UIntPtr result);
+'@
+      }
+
+      # Broadcast WM_SETTINGCHANGE to the current desktop after applying the Widgets policy.
+      $reply = [UIntPtr]::Zero
+      $sent = [Winkit.TaskbarPolicyNotification]::SendMessageTimeout(
+        [IntPtr]0xffff, 0x001a, [UIntPtr]::Zero, 'Policy', 2, 1000, [ref]$reply
+      )
+      if ($sent -eq [IntPtr]::Zero) {
+        Write-Warning 'Widgets policy was saved. Sign out and back in if the taskbar still shows weather.'
+      }
+    }
+    catch {
+      Write-Warning "Widgets policy was saved. Desktop notification failed: $($_.Exception.Message)"
+    }
   }
 
   if ($Instant -and -not $DryRun) {
