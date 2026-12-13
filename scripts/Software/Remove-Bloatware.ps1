@@ -14,6 +14,8 @@
 
   Provisioned package removal is enabled by default because many sponsored
   Windows 11 stubs are provisioned but not installed until first sign-in.
+  Windows can also pin LinkedIn before installing it. To remove an existing
+  LinkedIn pin when no package is present, right-click it and select Unpin from Start.
 .PARAMETER Group
   Built-in group names to remove. Defaults to Default and OEM. Risky remains
   explicit opt-in.
@@ -229,7 +231,7 @@ $_packageGroups = @{
     '*Duolingo*'
     'PandoraMediaInc*'
     'Flipboard.Flipboard*'
-    'LinkedInfoWindows*'
+    '7EE7776C.LinkedInforWindows'
     '*TikTok*'
     'BytedancePte.Ltd.TikTok*'
     '*WhatsApp*'
