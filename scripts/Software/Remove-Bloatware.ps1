@@ -714,14 +714,16 @@ if ($PSBoundParameters.ContainsKey('Config')) {
   try {
     $_extension = [System.IO.Path]::GetExtension($_configPath)
     if ($_extension -eq '.psd1') {
-      $_configGroups = Import-PowerShellDataFile -Path $_configPath
+      $_configGroups = Import-PowerShellDataFile -LiteralPath $_configPath -ErrorAction Stop
+      foreach ($_entry in $_configGroups.GetEnumerator()) {
+        $_packageGroups[$_entry.Key] = @($_entry.Value)
+      }
     }
     else {
       $_configGroups = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $_configPath -Raw -ErrorAction Stop) -ErrorAction Stop
-    }
-
-    foreach ($_property in $_configGroups.PSObject.Properties) {
-      $_packageGroups[$_property.Name] = @($_property.Value)
+      foreach ($_property in $_configGroups.PSObject.Properties) {
+        $_packageGroups[$_property.Name] = @($_property.Value)
+      }
     }
   }
   catch {
