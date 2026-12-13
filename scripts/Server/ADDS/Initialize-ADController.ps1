@@ -463,16 +463,9 @@ function Invoke-ValidatePhase {
   }
   Add-OperationResult -Results $diagnostics -Target 'DSRM' -Source 'ADDS' -Action 'Validate' -Status 'Completed' -Detail 'DSRM password meets complexity requirements.'
 
-  # 5. Domain-role state: already promoted -> short-circuit; partial state
-  #    (NTDS installed but not a DC) -> fail loudly, never auto-guess.
+  # 5. Skip feature installation and prechecks for an existing controller.
   $stateScript = {
-    $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
-    $ntds = Get-Service -Name NTDS -ErrorAction SilentlyContinue
-    [pscustomobject]@{
-      DomainRole    = $computerSystem.DomainRole
-      Domain        = $computerSystem.Domain
-      NTDSInstalled = ($null -ne $ntds)
-    }
+    Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop | Select-Object DomainRole, Domain
   }
 
   $state = $null
@@ -507,7 +500,7 @@ function Invoke-ValidatePhase {
       if (-not $installed) {
         $installResult = Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools -Confirm:$false
         $installed = [bool]$installResult.Success
-        $rebootRequired = [bool]$installResult.RestartNeeded
+        $rebootRequired = $installResult.RestartNeeded -ne 'No'
       }
       [pscustomobject]@{
         Installed      = $installed
@@ -541,7 +534,7 @@ function Invoke-ValidatePhase {
   if ($featureRebootRequired) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'WindowsFeature' -Action 'Install' -Status 'Failed' -Detail 'The feature install requires a reboot.'
-    return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The AD-Domain-Services feature install requires a reboot. Reboot the target and re-run.'
+    return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $true -ErrorText 'The AD-Domain-Services feature install requires a reboot. Reboot the target and re-run.'
   }
 
   # 7. Test-ADDSForestInstallation in a fresh session so the newly installed
@@ -615,12 +608,22 @@ function Invoke-PromotePhase {
   # State detection: never re-attempt promotion against an existing or
   # partially promoted domain controller.
   $stateScript = {
-    $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
+    $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
     $ntds = Get-Service -Name NTDS -ErrorAction SilentlyContinue
+    $databasePath = Join-Path $env:SystemRoot 'NTDS\ntds.dit'
+    $parametersKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters'
+    if (Test-Path -LiteralPath $parametersKey -ErrorAction Stop) {
+      $configuredPath = (Get-Item -LiteralPath $parametersKey -ErrorAction Stop).GetValue('DSA Database file')
+      if ($configuredPath) {
+        $databasePath = $configuredPath
+      }
+    }
+
     [pscustomobject]@{
-      DomainRole    = $computerSystem.DomainRole
-      Domain        = $computerSystem.Domain
-      NTDSInstalled = ($null -ne $ntds)
+      DomainRole      = $computerSystem.DomainRole
+      Domain          = $computerSystem.Domain
+      DirectoryActive = $ntds.Status -eq 'Running'
+      DatabaseExists  = Test-Path -LiteralPath $databasePath -PathType Leaf -ErrorAction Stop
     }
   }
 
@@ -644,10 +647,10 @@ function Invoke-PromotePhase {
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Target is already a domain controller in $($state.Domain); expected $DomainName."
   }
 
-  if ($state.NTDSInstalled) {
+  if ($state.DirectoryActive -or $state.DatabaseExists) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-    Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Failed' -Detail 'NTDS service present but machine is not a domain controller - partial promotion state.'
-    return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The target is in a partially promoted state (NTDS present, not a DC). Do not re-attempt automatically; demote with Uninstall-ADDSDomainController or rebuild from a clean snapshot, then re-run.'
+    Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Failed' -Detail 'The non-controller target has a running directory service or an existing directory database.'
+    return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Existing directory state requires review before forest creation. Inspect the AD DS deployment logs and pending reboot state.'
   }
 
   if (-not $PSCmdlet.ShouldProcess($Server, "Promote to domain controller of $DomainName")) {
