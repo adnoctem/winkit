@@ -183,6 +183,105 @@ Describe 'Exchange setup profiles' {
     }
   }
 
+  Context 'Exchange verification' {
+    BeforeAll {
+      function Get-WinkitVerifyExchangeServer {
+        param(
+          [string]
+          $Identity
+        )
+        throw "Unexpected unmocked Exchange server query for $Identity."
+      }
+
+      function Get-WinkitVerifyMailboxDatabase {
+        param(
+          [string]
+          $Server,
+
+          [switch]
+          $Status
+        )
+        throw "Unexpected unmocked database query for $Server (Status=$Status)."
+      }
+    }
+
+    BeforeEach {
+      $script:Mode = 'Full'
+      $script:serviceState = 'Running'
+      Mock Invoke-Command -RemoveParameterType Session {
+        @{
+          Name     = 'EX01'
+          Fqdn     = 'ex01.winkit.test'
+          Services = @(@{ Name = 'MSExchangeTransport'; Status = $script:serviceState })
+        }
+      }
+      Mock New-PSSession { 'exchange session' }
+      Mock Import-PSSession -RemoveParameterType Session { [psmoduleinfo]::new($false) }
+      Mock Remove-Module {}
+      Mock Get-WinkitVerifyExchangeServer { @{ Name = 'EX01'; AdminDisplayVersion = '15.2'; ServerRole = 'Mailbox' } }
+      Mock Get-WinkitVerifyMailboxDatabase { @{ Name = 'DB1'; Mounted = $true } }
+    }
+
+    It 'queries the Exchange endpoint by DNS name with Kerberos and reports a mounted database' {
+      $result = Invoke-VerifyPhase
+
+      $result.success | Should -BeTrue
+      ($result.diagnostics | Where-Object Target -eq 'MailboxDatabases').Detail | Should -Be '1 of 1 databases mounted.'
+      Should -Invoke New-PSSession -Exactly -Times 1 -ParameterFilter {
+        $ConfigurationName -eq 'Microsoft.Exchange' -and $Authentication -eq 'Kerberos' -and
+        $ConnectionUri[0].Host -eq 'ex01.winkit.test' -and $Credential -eq $script:Credential
+      }
+      Should -Invoke Get-WinkitVerifyMailboxDatabase -Exactly -Times 1 -ParameterFilter { $Server -eq 'EX01' -and $Status }
+      Should -Invoke Remove-PSSession -Exactly -Times 2
+      Should -Invoke Remove-Module -Exactly -Times 1
+    }
+
+    It 'identifies a database query error after connecting to Exchange' {
+      Mock Get-WinkitVerifyMailboxDatabase { throw 'Database RPC unavailable' }
+
+      $result = Invoke-VerifyPhase
+
+      $result.success | Should -BeFalse
+      $result.error | Should -Match 'Get-MailboxDatabase: Database RPC unavailable'
+      ($result.diagnostics | Where-Object Target -eq 'ExchangeManagementShell').Status | Should -Be 'Completed'
+      Should -Invoke Remove-PSSession -Exactly -Times 2
+    }
+
+    It 'reports an endpoint connection failure and releases the WinRM session' {
+      Mock New-PSSession { throw 'Kerberos endpoint unavailable' }
+
+      $result = Invoke-VerifyPhase
+
+      $result.success | Should -BeFalse
+      $result.error | Should -Match 'ExchangeManagementShell: Kerberos endpoint unavailable'
+      Should -Invoke Get-WinkitVerifyExchangeServer -Exactly -Times 0
+      Should -Invoke Remove-PSSession -Exactly -Times 1
+    }
+
+    It 'keeps service failures and dismounted database observations distinct' {
+      $script:serviceState = 'Stopped'
+      Mock Get-WinkitVerifyMailboxDatabase { @{ Name = 'DB1'; Mounted = $false } }
+
+      $result = Invoke-VerifyPhase
+
+      $result.success | Should -BeFalse
+      ($result.diagnostics | Where-Object Target -eq 'MSExchangeTransport').Status | Should -Be 'Failed'
+      ($result.diagnostics | Where-Object Target -eq 'MailboxDatabases').Status | Should -Be 'Warn'
+    }
+
+    It 'checks Management Tools without connecting to a Mailbox endpoint' {
+      $script:Mode = 'ManagementTools'
+      Mock Invoke-Command -RemoveParameterType Session { throw 'Snap-in registration missing' }
+
+      $result = Invoke-VerifyPhase
+
+      $result.success | Should -BeFalse
+      $result.error | Should -Match 'ExchangeManagementShell: Snap-in registration missing'
+      Should -Invoke New-PSSession -Exactly -Times 0
+      Should -Invoke Remove-PSSession -Exactly -Times 1
+    }
+  }
+
   Context 'forest functional level preflight' {
     BeforeEach {
       Mock Test-RemoteHostReachability { @{ Channels = @() } }

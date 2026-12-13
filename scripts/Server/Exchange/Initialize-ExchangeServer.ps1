@@ -39,8 +39,11 @@
                /Mode:Install. Setup.exe is re-runnable after failure - rely on
                its built-in resume behavior; do not manufacture state
                detection that the installer already provides.
-    Verify   - Exchange services, Management Shell availability, server and
-               database state.
+    Verify   - Full mode checks services through WinRM and queries server and
+               database state through the target's Exchange PowerShell endpoint.
+               Run from a computer that can resolve the Mailbox server's domain
+               DNS name and use Kerberos. ManagementTools checks the snap-in
+               on the target through Windows PowerShell.
 
   Without -Phase every phase runs in order. -Phase runs only the named phase
   (intended for crash recovery); combine -Phase <name> -Finish to resume the
@@ -1554,78 +1557,98 @@ function Invoke-VerifyPhase {
     return Write-PhaseEnvelope -PhaseName 'verify' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
   }
 
-  $verifyScript = {
-    param($mode)
-    $checks = @()
-    if ($mode -eq 'Full') {
-      $serviceNames = @('MSExchangeADTopology', 'MSExchangeIS', 'MSExchangeTransport', 'MSExchangeFrontEndTransport', 'MSExchangeMailboxAssistants', 'MSExchangeRepl', 'MSExchangeRPC', 'MSExchangeDagMgmt', 'W3SVC')
-      foreach ($name in $serviceNames) {
-        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
-        $checks += [pscustomobject]@{
-          Name   = $name
-          Status = if ($service) { $service.Status.ToString() } else { 'Missing' }
+  $exchangeSession = $null
+  $exchangeModule = $null
+  $target = 'ExchangeManagementShell'
+  $success = $true
+  $errorText = $null
+  try {
+    if ($Mode -eq 'ManagementTools') {
+      $loadTools = {
+        Add-PSSnapin Microsoft.Exchange.Management.PowerShell.SnapIn -ErrorAction Stop
+      }
+      Invoke-Command -Session $session -ScriptBlock $loadTools -ErrorAction Stop
+      Add-OperationResult -Results $diagnostics -Target $target -Source 'Exchange' -Action 'Verify' -Status 'Completed' -Detail 'Management Tools snap-in loaded.'
+    }
+    else {
+      $target = 'ExchangeServices'
+      $readServices = {
+        $system = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        $serviceNames = @(
+          'MSExchangeADTopology', 'MSExchangeIS', 'MSExchangeTransport', 'MSExchangeFrontEndTransport',
+          'MSExchangeMailboxAssistants', 'MSExchangeRepl', 'MSExchangeRPC', 'MSExchangeDagMgmt', 'W3SVC'
+        )
+        $services = foreach ($name in $serviceNames) {
+          $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+          [pscustomobject]@{
+            Name   = $name
+            Status = if ($service) { $service.Status.ToString() } else { 'Missing' }
+          }
+        }
+        [pscustomobject]@{
+          Name     = $system.Name
+          Fqdn     = "$($system.DNSHostName).$($system.Domain)"
+          Services = @($services)
         }
       }
-    }
-    $emsOk = $false
-    $serverInfo = $null
-    $databaseStates = @()
-    try {
-      Add-PSSnapin Microsoft.Exchange.Management.PowerShell.SnapIn -ErrorAction Stop
-      $emsOk = $true
-      if ($mode -eq 'Full') {
-        $serverInfo = Get-ExchangeServer -Identity $env:COMPUTERNAME -ErrorAction Stop | Select-Object Name, AdminDisplayVersion, ServerRole
-        $databaseStates = @(Get-MailboxDatabase -Server $env:COMPUTERNAME -Status -ErrorAction SilentlyContinue | Select-Object Name, Mounted)
+      $inventory = Invoke-Command -Session $session -ScriptBlock $readServices -ErrorAction Stop
+      foreach ($service in $inventory.Services) {
+        $status = 'Completed'
+        if ($service.Status -ne 'Running') {
+          $success = $false
+          $status = 'Failed'
+        }
+        Add-OperationResult -Results $diagnostics -Target $service.Name -Source 'ExchangeService' -Action 'Verify' -Status $status -Detail $service.Status
       }
-    }
-    catch {
-      $emsOk = $false
-    }
-    [pscustomobject]@{
-      Services        = $checks
-      EMSSnapinLoaded = $emsOk
-      ServerInfo      = $serverInfo
-      DatabaseStates  = $databaseStates
-    }
-  }
 
-  $verify = $null
-  try {
-    $verify = Invoke-Command -Session $session -ScriptBlock $verifyScript -ArgumentList $Mode -ErrorAction Stop
+      # Use the member's DNS name for Kerberos even when the initial WinRM target was an IP.
+      $target = 'ExchangeManagementShell'
+      $connection = @{
+        ConfigurationName = 'Microsoft.Exchange'
+        ConnectionUri     = [uribuilder]::new('http', $inventory.Fqdn, 80, '/PowerShell/').Uri
+        Authentication    = 'Kerberos'
+        Credential        = $Credential
+        ErrorAction       = 'Stop'
+      }
+      $exchangeSession = New-PSSession @connection
+      $exchangeModule = Import-PSSession -Session $exchangeSession -CommandName Get-ExchangeServer, Get-MailboxDatabase -Prefix WinkitVerify -DisableNameChecking -ErrorAction Stop
+      Add-OperationResult -Results $diagnostics -Target $target -Source 'Exchange' -Action 'Verify' -Status 'Completed' -Detail "Connected to the Exchange management endpoint on $($inventory.Fqdn)."
+
+      $target = 'Get-ExchangeServer'
+      $serverInfo = Get-WinkitVerifyExchangeServer -Identity $inventory.Name -ErrorAction Stop
+      if (-not $serverInfo.Name -or $serverInfo.Name -ne $inventory.Name) {
+        throw "Exchange did not return the expected server '$($inventory.Name)'."
+      }
+      Add-OperationResult -Results $diagnostics -Target $serverInfo.Name -Source 'ExchangeServer' -Action 'Verify' -Status 'Completed' -Detail "Version: $($serverInfo.AdminDisplayVersion), roles: $($serverInfo.ServerRole)"
+
+      $target = 'Get-MailboxDatabase'
+      $databases = @(Get-WinkitVerifyMailboxDatabase -Server $inventory.Name -Status -ErrorAction Stop)
+      $mounted = @($databases | Where-Object { $_.Mounted -eq $true })
+      $status = 'Completed'
+      if ($databases.Count -eq 0 -or $mounted.Count -lt $databases.Count) {
+        $status = 'Warn'
+      }
+      Add-OperationResult -Results $diagnostics -Target 'MailboxDatabases' -Source 'ExchangeServer' -Action 'Verify' -Status $status -Detail "$($mounted.Count) of $($databases.Count) databases mounted."
+    }
   }
   catch {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-    Add-OperationResult -Results $diagnostics -Target $Server -Source 'Exchange' -Action 'Verify' -Status 'Failed' -Detail (Get-RedactedError $_)
-    return Write-PhaseEnvelope -PhaseName 'verify' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
+    $success = $false
+    $errorText = "${target}: $(Get-RedactedError $_)"
+    Add-OperationResult -Results $diagnostics -Target $target -Source 'Exchange' -Action 'Verify' -Status 'Failed' -Detail $errorText
   }
-  Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-
-  $serviceOk = $true
-  foreach ($serviceEntry in $verify.Services) {
-    Add-OperationResult -Results $diagnostics -Target $serviceEntry.Name -Source 'ExchangeService' -Action 'Verify' -Status $(if ($serviceEntry.Status -eq 'Running') { 'Completed' } else { 'Failed' }) -Detail $serviceEntry.Status
-    if ($serviceEntry.Status -ne 'Running') {
-      $serviceOk = $false
+  finally {
+    if ($exchangeModule) {
+      Remove-Module -ModuleInfo $exchangeModule -ErrorAction SilentlyContinue
     }
+    if ($exchangeSession) {
+      Remove-PSSession -Session $exchangeSession -ErrorAction SilentlyContinue
+    }
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
   }
-
-  Add-OperationResult -Results $diagnostics -Target 'ExchangeManagementShell' -Source 'Exchange' -Action 'Verify' -Status $(if ($verify.EMSSnapinLoaded) { 'Completed' } else { 'Failed' }) -Detail $(if ($verify.EMSSnapinLoaded) { 'Management Shell available.' } else { 'Management Shell snapin failed to load.' })
-
-  if ($Mode -eq 'Full' -and $verify.ServerInfo) {
-    Add-OperationResult -Results $diagnostics -Target $verify.ServerInfo.Name -Source 'ExchangeServer' -Action 'Verify' -Status 'Completed' -Detail "Version: $($verify.ServerInfo.AdminDisplayVersion), Roles: $($verify.ServerInfo.ServerRole)"
-    $mounted = @($verify.DatabaseStates | Where-Object { $_.Mounted })
-    Add-OperationResult -Results $diagnostics -Target 'MailboxDatabases' -Source 'ExchangeServer' -Action 'Verify' -Status $(if ($verify.DatabaseStates.Count -gt 0) { 'Completed' } else { 'Warn' }) -Detail "$($mounted.Count) of $($verify.DatabaseStates.Count) databases mounted."
+  if (-not $success -and -not $errorText) {
+    $errorText = 'One or more required Exchange services failed verification.'
   }
-
-  $success = $verify.EMSSnapinLoaded
-  if ($Mode -eq 'Full') {
-    $success = ($success -and $serviceOk -and $null -ne $verify.ServerInfo)
-  }
-
-  if (-not $success) {
-    return Write-PhaseEnvelope -PhaseName 'verify' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Exchange verification failed - see diagnostics for details.'
-  }
-
-  Write-PhaseEnvelope -PhaseName 'verify' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
+  Write-PhaseEnvelope -PhaseName 'verify' -Success $success -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $errorText
 }
 
 # ---------------------------------------------------------------------------
