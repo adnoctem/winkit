@@ -20,7 +20,7 @@
                  five FSMO roles must resolve to this server.
     Shares     - SYSVOL and NETLOGON must be reachable (replication init).
     Time       - w32tm must report a configured time source.
-    dcdiag     - connectivity, advertising, services, sysvolcheck, kcc,
+    dcdiag     - connectivity, advertising, services, sysvolcheck, KccEvent,
                  netlogons, replications, dns - any failed test is a failure.
     Event logs - Error events in the last 24 hours in the Directory Service,
                  DNS Server, and DFS Replication logs are counted (Warn when
@@ -179,13 +179,34 @@ $checkScript = {
   }
 
   try {
-    $dcdiagOutput = (& dcdiag /s:localhost /test:connectivity /test:advertising /test:services /test:sysvolcheck /test:kcc /test:netlogons /test:replications /test:dns) 2>&1 | Out-String
+    $dcdiagTests = @(
+      '/s:localhost'
+      '/test:Connectivity'
+      '/test:Advertising'
+      '/test:Services'
+      '/test:SysVolCheck'
+      '/test:KccEvent'
+      '/test:NetLogons'
+      '/test:Replications'
+      '/test:DNS'
+    )
+    $dcdiagOutput = & dcdiag @dcdiagTests 2>&1 | Out-String
+    $exitCode = $LASTEXITCODE
     $failedMarkers = @($dcdiagOutput -split "`r?`n" | Where-Object { $_ -match 'failed test' })
+    $passed = $exitCode -eq 0 -and $failedMarkers.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($dcdiagOutput)
+    $detail = 'all selected tests passed'
+    if (-not $passed) {
+      $detail = "dcdiag exit code $exitCode. $($failedMarkers -join ' ')".Trim()
+      if ([string]::IsNullOrWhiteSpace($dcdiagOutput)) {
+        $detail += ' No output received.'
+      }
+    }
+
     $checks += [pscustomobject]@{
       Category = 'dcdiag'
       Name     = 'TestSuite'
-      Status   = $(if ($failedMarkers.Count -eq 0) { 'Pass' } else { 'Fail' })
-      Detail   = $(if ($failedMarkers.Count -eq 0) { 'all selected tests passed' } else { "$($failedMarkers.Count) failed test marker(s) found" })
+      Status   = $(if ($passed) { 'Pass' } else { 'Fail' })
+      Detail   = $detail
     }
   }
   catch {
@@ -196,15 +217,26 @@ $checkScript = {
   foreach ($logName in @('Directory Service', 'DNS Server', 'DFS Replication')) {
     try {
       $count = @(Get-WinEvent -FilterHashtable @{ LogName = $logName; Level = 2; StartTime = $since } -ErrorAction Stop).Count
-      $checks += [pscustomobject]@{
-        Category = 'EventLog'
-        Name     = $logName
-        Status   = $(if ($count -eq 0) { 'Pass' } else { 'Warn' })
-        Detail   = "$count error event(s) in the last 24 hours"
-      }
     }
     catch {
-      $checks += [pscustomobject]@{ Category = 'EventLog'; Name = $logName; Status = 'Pass'; Detail = 'log unavailable' }
+      if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
+        $checks += [pscustomobject]@{
+          Category = 'EventLog'
+          Name     = $logName
+          Status   = 'Warn'
+          Detail   = "Could not read the event log: $($_.Exception.Message)"
+        }
+        continue
+      }
+
+      $count = 0
+    }
+
+    $checks += [pscustomobject]@{
+      Category = 'EventLog'
+      Name     = $logName
+      Status   = $(if ($count -eq 0) { 'Pass' } else { 'Warn' })
+      Detail   = "$count error event(s) in the last 24 hours"
     }
   }
 
