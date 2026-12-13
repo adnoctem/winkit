@@ -20,6 +20,8 @@ Describe 'Exchange setup profiles' {
     $script:DomainName = 'winkit.test'
     $script:OrganizationName = 'WinkitLab'
     $script:OutputPath = $null
+    $script:SetupTimeoutMinutes = 1
+    $script:setupLauncher = (Get-Command Invoke-SetupExeStep).ScriptBlock
   }
 
   BeforeEach {
@@ -34,6 +36,26 @@ Describe 'Exchange setup profiles' {
     Mock Invoke-PrereqInstaller { @{ Success = $true } }
     Mock Invoke-UcmaInstall { $true }
     Mock Invoke-SetupExeStep { @{ Success = $true } }
+  }
+
+  It 'returns the native exit code and both console streams from a real setup job' {
+    $diagnostics = [System.Collections.ArrayList]@('Connected to simulated server')
+    Mock Invoke-Command -RemoveParameterType Session { & $ScriptBlock @ArgumentList }
+    Mock Start-Sleep { [Threading.Thread]::Sleep(100) }
+
+    $launch = @{
+      Session     = 'simulated session'
+      SetupExe    = $env:ComSpec
+      Arguments   = @('/d', '/c', 'echo setup-output & echo setup-error 1>&2 & exit /b 17')
+      StepName    = 'Native output probe'
+      Diagnostics = $diagnostics
+    }
+    $result = & $script:setupLauncher @launch
+
+    $result.ExitCode | Should -Be 17
+    $result.Success | Should -BeFalse
+    $result.LogExcerpt | Should -Match 'setup-output'
+    $result.LogExcerpt | Should -Match 'setup-error'
   }
 
   It 'installs SE Mailbox with the v14 runtime and URL Rewrite before Setup adds remaining features' {

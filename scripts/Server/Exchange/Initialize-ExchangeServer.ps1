@@ -579,12 +579,39 @@ function Invoke-SetupExeStep {
     param($setupPath, $setupArgs)
     $inner = {
       param($path, $argsList)
-      $process = Start-Process -FilePath $path -ArgumentList $argsList -Wait -PassThru -NoNewWindow -ErrorAction Stop
-      $logPath = Join-Path -Path "$env:SystemDrive\ExchangeSetupLogs" -ChildPath 'ExchangeSetup.log'
-      $logTail = if (Test-Path -LiteralPath $logPath) { @(Get-Content -LiteralPath $logPath -Tail 25) } else { @() }
-      [pscustomobject]@{
-        ExitCode = $process.ExitCode
-        LogTail  = $logTail
+      # Start-Job uses its child process's stdout for the PowerShell remoting protocol.
+      $stdout = $null
+      $stderr = $null
+      try {
+        $stdout = [IO.Path]::GetTempFileName()
+        $stderr = [IO.Path]::GetTempFileName()
+        $launch = @{
+          FilePath               = $path
+          ArgumentList           = $argsList
+          RedirectStandardOutput = $stdout
+          RedirectStandardError  = $stderr
+          NoNewWindow            = $true
+          Wait                   = $true
+          PassThru               = $true
+          ErrorAction            = 'Stop'
+        }
+        $process = Start-Process @launch
+
+        $logPath = Join-Path -Path "$env:SystemDrive\ExchangeSetupLogs" -ChildPath 'ExchangeSetup.log'
+        $logTail = if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Tail 25 }
+        [pscustomobject]@{
+          ExitCode = $process.ExitCode
+          LogTail  = $logTail
+          Stdout   = @(Get-Content -LiteralPath $stdout -Tail 10)
+          Stderr   = @(Get-Content -LiteralPath $stderr -Tail 10)
+        }
+      }
+      finally {
+        foreach ($file in @($stdout, $stderr)) {
+          if ($file) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+          }
+        }
       }
     }
     $job = Start-Job -ScriptBlock $inner -ArgumentList $setupPath, $setupArgs
@@ -641,15 +668,12 @@ function Invoke-SetupExeStep {
     if (-not $job) {
       return $null
     }
-    $output = @()
     try {
-      $output = @(Receive-Job -Id $id -ErrorAction Stop)
+      Receive-Job -Id $id -ErrorAction Stop
     }
-    catch {
-      $output = @()
+    finally {
+      Remove-Job -Id $id -Force -ErrorAction SilentlyContinue
     }
-    Remove-Job -Id $id -Force -ErrorAction SilentlyContinue
-    if ($output.Count -gt 0) { $output[0] } else { $null }
   }
 
   $result = $null
@@ -667,6 +691,12 @@ function Invoke-SetupExeStep {
   }
 
   $excerpt = if ($result.LogTail) { ($result.LogTail -join "`n") } else { '(no ExchangeSetup.log content yet)' }
+  if ($result.Stdout) {
+    $excerpt += "`nSetup stdout:`n" + ($result.Stdout -join "`n")
+  }
+  if ($result.Stderr) {
+    $excerpt += "`nSetup stderr:`n" + ($result.Stderr -join "`n")
+  }
 
   $bannerFound = [bool]($result.LogTail -match 'completed successfully')
   $success = ($result.ExitCode -eq 0 -and $bannerFound)
