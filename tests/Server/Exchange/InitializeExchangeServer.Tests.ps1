@@ -25,6 +25,7 @@ Describe 'Exchange setup profiles' {
   }
 
   BeforeEach {
+    $script:LocalPrepare = $false
     Mock New-TargetSession {
       $null = $Diagnostics.Add('Connected to simulated server')
       return 'simulated session'
@@ -102,6 +103,7 @@ Describe 'Exchange setup profiles' {
     $script:ConfirmSchemaExtension = $true
     $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
     Mock Install-ExchangeFeature { @{ Success = $true; RebootRequired = $true } }
+    Mock Invoke-Command -RemoveParameterType Session { @{ Controller = 'dc.winkit.test' } }
 
     $result = Invoke-PreparePhase
 
@@ -109,6 +111,61 @@ Describe 'Exchange setup profiles' {
     $result.rebootRequired | Should -BeTrue
     Should -Invoke Install-ExchangeFeature -Exactly -Times 1 -ParameterFilter { $Features -contains 'RSAT-ADDS' }
     Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+  }
+
+  Context 'directory preparation identity' {
+    BeforeEach {
+      $script:Mode = 'Full'
+      $script:ExchangeVersion = 'SE-CU1'
+      $script:ConfirmSchemaExtension = $true
+      $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
+    }
+
+    It 'reports an unreadable directory before changing features or schema' {
+      Mock Invoke-Command -RemoveParameterType Session { throw 'Directory sign-in failed' }
+
+      $result = Invoke-PreparePhase
+
+      $result.success | Should -BeFalse
+      $result.error | Should -Match 'Directory sign-in failed'
+      $result.error | Should -Match 'LocalPrepare'
+      Should -Invoke Install-ExchangeFeature -Exactly -Times 0
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+      Should -Invoke Remove-PSSession -Exactly -Times 1
+    }
+
+    It 'checks the existing organization before invoking Setup' {
+      Mock Invoke-Command -RemoveParameterType Session { @{ Controller = 'dc.winkit.test'; Organization = 'DifferentOrg' } }
+
+      (Invoke-PreparePhase).success | Should -BeFalse
+
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+    }
+
+    It 'retains all preparation steps for a <case> forest' -TestCases @(
+      @{ case = 'new'; existing = $null; includeName = $true }
+      @{ case = 'previously prepared'; existing = 'WinkitLab'; includeName = $false }
+    ) {
+      $script:existingOrg = $existing
+      Mock Invoke-Command -RemoveParameterType Session { @{ Controller = 'dc.winkit.test'; Organization = $script:existingOrg } }
+      $script:LocalPrepare = $true
+
+      (Invoke-PreparePhase).success | Should -BeTrue
+
+      Should -Invoke New-TargetSession -Exactly -Times 1 -ParameterFilter { $Loopback -and -not $SessionCredential }
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 3
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 1 -ParameterFilter {
+        $StepName -eq '/PrepareAD' -and ([bool]($Arguments -like '/OrganizationName:*') -eq $includeName)
+      }
+    }
+
+    It 'requires schema confirmation for local preparation before opening a session' {
+      $result = & $entryPoint -LocalPrepare -DomainName $DomainName -OrganizationName $OrganizationName -ExchangeMediaPath $ExchangeMediaPath
+
+      $result.success | Should -BeFalse
+      $result.phase | Should -Be 'prepare'
+      $result.error | Should -Match 'ConfirmSchemaExtension'
+    }
   }
 
   It 'retains the CU14 Mailbox prerequisites' {

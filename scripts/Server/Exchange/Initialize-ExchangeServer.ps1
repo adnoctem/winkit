@@ -67,6 +67,15 @@
   fresh session: Kerberos group memberships are baked into the logon ticket,
   and a session opened before the membership change will not reflect it.
 
+.PARAMETER LocalPrepare
+  Run the Full Prepare phase from an elevated domain sign-in on the preparation
+  computer. The local WinRM session uses the signed-in operator's network token
+  to contact AD. Mount the Exchange media on that computer.
+
+.PARAMETER PreparationConfigurationName
+  Existing WinRM endpoint on the target configured to run with the directory
+  rights required by Exchange Setup. Applies only to remote Prepare.
+
 .PARAMETER Mode
   Installation scope: Full (Mailbox role) or ManagementTools (Exchange
   Management Tools only, no prep stages).
@@ -129,6 +138,11 @@
   Resumes a crashed run at the Install phase and continues through Verify.
 
 .EXAMPLE
+  PS> ./Initialize-ExchangeServer.ps1 -LocalPrepare -ExchangeVersion SE-CU1 -DomainName winkit.test -OrganizationName WinkitLab -ExchangeMediaPath 'D:\Setup.exe' -ConfirmSchemaExtension
+  Runs all three AD preparation steps from the signed-in domain administrator's
+  elevated console. Resume the remote workflow with -Phase Install -Finish.
+
+.EXAMPLE
   PS> ./Initialize-ExchangeServer.ps1 -Server EX01 -Credential $domainAdmin -Mode Full -ExchangeVersion SE-CU1 -DomainName winkit.test -OrganizationName WinkitLab -ExchangeMediaPath 'D:\Setup.exe' -Phase Validate
   Checks the member server and staged Exchange SE CU1 media before forest preparation.
 
@@ -150,21 +164,34 @@
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OrganizationName', Justification = 'Consumed by phase functions.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'ExchangeMediaPath', Justification = 'Consumed by phase and helper functions.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'ConfirmSchemaExtension', Justification = 'Consumed by the Prepare phase.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'PreparationConfigurationName', Justification = 'Consumed by the Prepare phase.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OutputPath', Justification = 'Consumed by Write-PhaseEnvelope.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OperationTimeoutMinutes', Justification = 'Consumed by New-TargetSession.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'SetupTimeoutMinutes', Justification = 'Consumed by Invoke-SetupExeStep.')]
 
-[CmdletBinding(SupportsShouldProcess = $true)]
+[CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Remote')]
 param (
-  [Parameter(Mandatory = $true)]
-  [string]$Server,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Remote')]
+  [string]
+  $Server,
 
-  [Parameter(Mandatory = $true)]
-  [pscredential]$Credential,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Remote')]
+  [pscredential]
+  $Credential,
 
-  [Parameter(Mandatory = $true)]
+  [Parameter(Mandatory = $true, ParameterSetName = 'LocalPrepare')]
+  [switch]
+  $LocalPrepare,
+
+  [Parameter(ParameterSetName = 'Remote')]
+  [ValidateNotNullOrEmpty()]
+  [string]
+  $PreparationConfigurationName,
+
+  [Parameter(Mandatory = $true, ParameterSetName = 'Remote')]
   [ValidateSet('ManagementTools', 'Full')]
-  [string]$Mode,
+  [string]
+  $Mode,
 
   [Parameter(Mandatory = $true)]
   [string]$DomainName,
@@ -180,12 +207,14 @@ param (
   [string]
   $ExchangeVersion = '2019-CU14',
 
-  [Parameter(Mandatory = $false)]
+  [Parameter(ParameterSetName = 'Remote')]
   [ValidateSet('Validate', 'Prepare', 'Install', 'Verify')]
-  [string]$Phase,
+  [string]
+  $Phase,
 
-  [Parameter(Mandatory = $false)]
-  [switch]$Finish,
+  [Parameter(ParameterSetName = 'Remote')]
+  [switch]
+  $Finish,
 
   [Parameter(Mandatory = $false)]
   [switch]$ConfirmSchemaExtension,
@@ -394,8 +423,17 @@ function New-TargetSession {
   [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Session management only; New/Remove-PSSession do not warrant ShouldProcess gating.')]
   [CmdletBinding()]
   param(
-    [Parameter(Mandatory = $true)]
-    [pscredential]$SessionCredential,
+    [Parameter(Mandatory = $true, ParameterSetName = 'Remote')]
+    [pscredential]
+    $SessionCredential,
+
+    [Parameter(ParameterSetName = 'Remote')]
+    [string]
+    $ConfigurationName,
+
+    [Parameter(Mandatory = $true, ParameterSetName = 'Loopback')]
+    [switch]
+    $Loopback,
 
     [System.Collections.ArrayList]$Diagnostics
   )
@@ -404,7 +442,21 @@ function New-TargetSession {
   $session = $null
 
   try {
-    $session = New-PSSession -ComputerName $Server -Credential $SessionCredential -SessionOption $sessionOption -ErrorAction Stop
+    if ($Loopback) {
+      $session = New-PSSession -ComputerName localhost -EnableNetworkAccess -SessionOption $sessionOption -ErrorAction Stop
+    }
+    else {
+      $connection = @{
+        ComputerName  = $Server
+        Credential    = $SessionCredential
+        SessionOption = $sessionOption
+        ErrorAction   = 'Stop'
+      }
+      if ($ConfigurationName) {
+        $connection.ConfigurationName = $ConfigurationName
+      }
+      $session = New-PSSession @connection
+    }
   }
   catch {
     if ($null -ne $Diagnostics) {
@@ -698,7 +750,10 @@ function Invoke-SetupExeStep {
     $excerpt += "`nSetup stderr:`n" + ($result.Stderr -join "`n")
   }
 
-  $bannerFound = [bool]($result.LogTail -match 'completed successfully')
+  $bannerFound = [bool](@($result.Stdout) -match 'Exchange Server setup operation completed successfully')
+  if (-not $bannerFound) {
+    $bannerFound = [bool]($result.LogTail -match 'Exchange Server setup operation completed successfully')
+  }
   $success = ($result.ExitCode -eq 0 -and $bannerFound)
   Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'ExchangeSetup' -Action 'Invoke' -Status $(if ($success) { 'Completed' } else { 'Failed' }) -Detail "exit code: $($result.ExitCode), completion banner found: $bannerFound" -Property @{ LogExcerpt = $excerpt }
 
@@ -1255,9 +1310,85 @@ function Invoke-PreparePhase {
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText '/PrepareSchema extends the schema for the entire forest and is effectively irreversible. Pass -ConfirmSchemaExtension to proceed, after verifying the target forest and Exchange version.'
   }
 
-  $session = New-TargetSession -SessionCredential $Credential -Diagnostics $diagnostics
+  if ($LocalPrepare) {
+    $session = New-TargetSession -Loopback -Diagnostics $diagnostics
+  }
+  else {
+    $session = New-TargetSession -SessionCredential $Credential -ConfigurationName $PreparationConfigurationName -Diagnostics $diagnostics
+  }
   if (-not $session) {
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
+  }
+
+  try {
+    $readDirectory = {
+      param($requestedDomain)
+
+      $domain = [DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
+      try {
+        $forest = $domain.Forest
+        try {
+          if ($requestedDomain -notin $forest.Domains.Name) {
+            throw "The requested domain '$requestedDomain' is outside the preparation computer's forest '$($forest.Name)'."
+          }
+        }
+        finally {
+          $forest.Dispose()
+        }
+        $dnsName = $domain.Name
+      }
+      finally {
+        $domain.Dispose()
+      }
+
+      # Query the configuration partition with Setup's identity before changing the forest.
+      $auth = [DirectoryServices.AuthenticationTypes]'Secure, Signing, Sealing'
+      $root = [DirectoryServices.DirectoryEntry]::new("LDAP://$dnsName/RootDSE")
+      try {
+        $root.AuthenticationType = $auth
+        $config = $root.Properties['configurationNamingContext'].Value
+        $controller = $root.Properties['dnsHostName'].Value
+      }
+      finally {
+        $root.Dispose()
+      }
+      if (-not $config -or -not $controller) {
+        throw 'The domain controller did not return its configuration naming context.'
+      }
+
+      $services = [DirectoryServices.DirectoryEntry]::new("LDAP://$controller/CN=Services,$config")
+      $services.AuthenticationType = $auth
+      $search = [DirectoryServices.DirectorySearcher]::new($services, '(objectClass=msExchOrganizationContainer)', [string[]]@('name'))
+      try {
+        $org = $search.FindOne()
+        [pscustomobject]@{
+          Controller   = $controller
+          Organization = if ($org) { [string]$org.Properties['name'][0] }
+        }
+      }
+      finally {
+        $search.Dispose()
+        $services.Dispose()
+      }
+    }
+    $directory = Invoke-Command -Session $session -ArgumentList $DomainName -ScriptBlock $readDirectory -ErrorAction Stop
+    if (-not $directory.Controller) {
+      throw 'The preparation session returned no directory result.'
+    }
+    Add-OperationResult -Results $diagnostics -Target 'DirectoryAuthentication' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Completed' -Detail "Read the Exchange configuration on $($directory.Controller) using the preparation session identity."
+  }
+  catch {
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    $detail = "The preparation session could not read the target forest. $(Get-RedactedError $_) Run -LocalPrepare from an elevated domain sign-in on the preparation computer, or select an AD-capable WinRM endpoint with -PreparationConfigurationName."
+    Add-OperationResult -Results $diagnostics -Target 'DirectoryAuthentication' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Failed' -Detail $detail
+    return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
+  }
+
+  if ($directory.Organization -and $directory.Organization -ne $OrganizationName) {
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    $detail = "The forest contains Exchange organization '$($directory.Organization)'. The requested organization is '$OrganizationName'."
+    Add-OperationResult -Results $diagnostics -Target 'OrganizationName' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Failed' -Detail $detail
+    return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
   }
 
   if (-not (Test-MediaReachable -Session $session -Diagnostics $diagnostics)) {
@@ -1286,7 +1417,11 @@ function Invoke-PreparePhase {
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText '/PrepareSchema failed. Review the log excerpt in diagnostics (or run CSS-Exchange SetupLogReviewer on the target for a deeper post-mortem). Setup.exe is resumable: fix the cause and re-run.'
   }
 
-  $adStep = Invoke-SetupExeStep -Session $session -SetupExe $ExchangeMediaPath -Arguments @('/PrepareAD', "/OrganizationName:`"$OrganizationName`"", $licenseFlag) -StepName '/PrepareAD' -Diagnostics $diagnostics
+  $adArguments = @('/PrepareAD', $licenseFlag)
+  if (-not $directory.Organization) {
+    $adArguments += "/OrganizationName:`"$OrganizationName`""
+  }
+  $adStep = Invoke-SetupExeStep -Session $session -SetupExe $ExchangeMediaPath -Arguments $adArguments -StepName '/PrepareAD' -Diagnostics $diagnostics
   if (-not $adStep.Success) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText '/PrepareAD failed. Review the log excerpt in diagnostics (or run CSS-Exchange SetupLogReviewer on the target for a deeper post-mortem). Setup.exe is resumable: fix the cause and re-run.'
@@ -1498,6 +1633,12 @@ function Invoke-VerifyPhase {
 # ---------------------------------------------------------------------------
 
 $phaseOrder = @('Validate', 'Prepare', 'Install', 'Verify')
+
+if ($LocalPrepare) {
+  $Server = $env:COMPUTERNAME
+  $Mode = 'Full'
+  $Phase = 'Prepare'
+}
 
 if ($Phase) {
   $startIndex = [array]::IndexOf($phaseOrder, $Phase)

@@ -28,6 +28,22 @@ The AD read scripts need the ActiveDirectory PowerShell module and connectivity 
 account must be able to read the selected objects. Store exports, maps, and reports **outside the managed winkit directory** in a folder
 whose access is restricted to the administrators who handle the account data.
 
+## Prepare Active Directory for Exchange
+
+Sign in to the preparation computer with a domain account that has the required Exchange preparation rights. Use an elevated console in the
+schema master's domain and AD site. From the installed winkit directory, run the following command with your domain, organization name and
+mounted Setup path. The confirmation switch authorizes a forest-wide schema change.
+
+```powershell
+.\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 -LocalPrepare -ExchangeVersion SE-CU1 `
+  -DomainName 'corp.example.com' -OrganizationName 'Contoso' -ExchangeMediaPath 'D:\Setup.exe' -ConfirmSchemaExtension
+```
+
+For remote preparation, `-PreparationConfigurationName` selects an existing WinRM endpoint whose execution identity can authenticate to AD
+and run Exchange Setup. Prepare checks directory access before installing prerequisites or launching Setup. After successful preparation,
+resume provisioning on the Mailbox server with `-Phase Install -Finish`.
+[Microsoft's preparation requirements](https://learn.microsoft.com/en-us/exchange/plan-and-deploy/prepare-ad-and-domains)
+
 ## Back up and restore DHCP
 
 Run these commands from the installed winkit directory in an elevated PowerShell session with the DHCP Server tools installed. Set the
