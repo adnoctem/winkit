@@ -237,9 +237,15 @@ try {
       }
       $_childParams['ErrorAction'] = 'Stop'
 
-      & $_script.Path @_childParams
+      $_childOutput = & $_script.Path @_childParams -PassThru
       if (-not $?) {
         throw "$($_script.Name) exited with code $LASTEXITCODE."
+      }
+
+      $_failures = @($_childOutput | Where-Object { $_.Status -eq 'Failed' })
+      if ($_failures.Count -gt 0) {
+        $_failedTargets = ($_failures | ForEach-Object { $_.Target }) -join ', '
+        throw "$($_script.Name) reported $($_failures.Count) failed operation(s): $_failedTargets"
       }
 
       $_stopwatch.Stop()
@@ -249,7 +255,7 @@ try {
     catch {
       $_stopwatch.Stop()
       Add-OperationResult -Results $_results -Target $_script.Name -Source 'Optimizer' -Action 'Run' -Status 'Failed' -Detail $_.Exception.Message
-      Write-Log -Message "    FAILED: $($_script.Name)" -Color Red
+      Write-Log -Message "    FAILED: $($_.Exception.Message)" -Color Red
 
       if ($StopOnError) {
         Write-Log -Message "Stopping - -StopOnError is set and step '$($_script.Name)' failed." -Color Red
