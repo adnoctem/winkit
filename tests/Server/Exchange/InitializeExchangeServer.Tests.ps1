@@ -21,6 +21,7 @@ Describe 'Exchange setup profiles' {
     $script:OrganizationName = 'WinkitLab'
     $script:OutputPath = $null
     $script:SetupTimeoutMinutes = 1
+    $script:rebootProbe = (Get-Command Get-TargetRebootBlocker).ScriptBlock
     $script:setupLauncher = (Get-Command Invoke-SetupExeStep).ScriptBlock
   }
 
@@ -31,7 +32,7 @@ Describe 'Exchange setup profiles' {
       return 'simulated session'
     }
     Mock Remove-PSSession {} -RemoveParameterType Session
-    Mock Test-TargetPendingReboot { $false }
+    Mock Get-TargetRebootBlocker {}
     Mock Test-MediaReachable { $true }
     Mock Install-ExchangeFeature { @{ Success = $true; RebootRequired = $false } }
     Mock Invoke-PrereqInstaller { @{ Success = $true } }
@@ -124,6 +125,47 @@ Describe 'Exchange setup profiles' {
       $script:ExchangeVersion = 'SE-CU1'
       $script:ConfirmSchemaExtension = $true
       $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
+    }
+
+    It 'stops Prepare before directory or feature changes when the reboot check is <state>' -TestCases @(
+      @{ state = 'pending'; pending = $true; expected = 'CBS RebootPending' }
+      @{ state = 'unavailable'; pending = $false; expected = 'Could not verify.*reboot status' }
+    ) {
+      param(
+        [string]
+        $state,
+
+        [bool]
+        $pending,
+
+        [string]
+        $expected
+      )
+
+      $script:rebootState = $state
+      Mock Get-TargetRebootBlocker { & $script:rebootProbe -Session $Session -Diagnostics $Diagnostics }
+      Mock Invoke-Command -RemoveParameterType Session {
+        if ($script:rebootState -eq 'unavailable') {
+          throw 'Reboot probe disconnected.'
+        }
+        & $ScriptBlock
+      }
+      Mock Test-Path { $LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending' } -ParameterFilter {
+        $LiteralPath -like 'HKLM:*'
+      }
+      Mock Get-ItemProperty {} -ParameterFilter { $Path -like 'HKLM:*' }
+      Mock Get-CimInstance {}
+
+      $result = Invoke-PreparePhase
+
+      $result.success | Should -BeFalse
+      $result.rebootRequired | Should -Be $pending
+      $result.error | Should -Match $expected
+      ($result.diagnostics | Where-Object Source -EQ 'PendingReboot').Status | Should -Be 'Failed'
+      Should -Invoke Invoke-Command -Exactly -Times 1
+      Should -Invoke Install-ExchangeFeature -Exactly -Times 0
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+      Should -Invoke Remove-PSSession -Exactly -Times 1
     }
 
     It 'reports an unreadable directory before changing features or schema' {

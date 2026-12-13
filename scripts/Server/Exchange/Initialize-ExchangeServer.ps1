@@ -476,9 +476,9 @@ function New-TargetSession {
   $session
 }
 
-function Test-TargetPendingReboot {
+function Get-TargetRebootBlocker {
   <#
-    Checks the standard pending-reboot indicators on the target before any
+    Returns a blocker when the target needs a reboot or its status is unavailable before a
     state-changing step.
   #>
   [CmdletBinding()]
@@ -492,7 +492,7 @@ function Test-TargetPendingReboot {
   $pendingScript = {
     $indicators = @()
 
-    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending' -ErrorAction Stop) {
       $indicators += 'CBS RebootPending'
     }
     $cbs = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing' -ErrorAction SilentlyContinue
@@ -546,19 +546,35 @@ function Test-TargetPendingReboot {
 
   try {
     $result = Invoke-Command -Session $Session -ScriptBlock $pendingScript -ErrorAction Stop
+    if ($result.PendingReboot -isnot [bool]) {
+      throw 'The target returned no reboot status.'
+    }
   }
   catch {
+    $detail = "Could not verify the target reboot status. $(Get-RedactedError $_)"
     if ($null -ne $Diagnostics) {
-      Add-OperationResult -Results $Diagnostics -Target $Server -Source 'PendingReboot' -Action 'Check' -Status 'Failed' -Detail (Get-RedactedError $_)
+      Add-OperationResult -Results $Diagnostics -Target $Server -Source 'PendingReboot' -Action 'Check' -Status 'Failed' -Detail $detail
     }
-    return $true
+    return [pscustomobject]@{
+      RebootRequired = $false
+      Detail         = $detail
+    }
+  }
+
+  if ($result.PendingReboot) {
+    $detail = "Windows has a pending reboot on '$Server' ($($result.Indicators -join ', ')). Restart the target and rerun the phase."
+    if ($null -ne $Diagnostics) {
+      Add-OperationResult -Results $Diagnostics -Target $Server -Source 'PendingReboot' -Action 'Check' -Status 'Failed' -Detail $detail
+    }
+    return [pscustomobject]@{
+      RebootRequired = $true
+      Detail         = $detail
+    }
   }
 
   if ($null -ne $Diagnostics) {
-    Add-OperationResult -Results $Diagnostics -Target $Server -Source 'PendingReboot' -Action 'Check' -Status $(if ($result.PendingReboot) { 'Failed' } else { 'Completed' }) -Detail $(if ($result.PendingReboot) { "Pending reboot detected - indicators: $($result.Indicators -join ', ')" } else { 'No pending reboot detected.' })
+    Add-OperationResult -Results $Diagnostics -Target $Server -Source 'PendingReboot' -Action 'Check' -Status 'Completed' -Detail 'No pending reboot detected.'
   }
-
-  [bool]$result.PendingReboot
 }
 
 function Test-MediaReachable {
@@ -1147,9 +1163,10 @@ function Invoke-ValidatePhase {
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
   }
 
-  if (Test-TargetPendingReboot -Session $session -Diagnostics $diagnostics) {
+  $blocker = Get-TargetRebootBlocker -Session $session -Diagnostics $diagnostics
+  if ($blocker) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-    return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'A reboot is pending on the target. Reboot it and re-run before proceeding.'
+    return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $blocker.RebootRequired -ErrorText $blocker.Detail
   }
 
   # Remote-management channel pre-flight (non-blocking diagnostic).
@@ -1323,6 +1340,12 @@ function Invoke-PreparePhase {
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
   }
 
+  $blocker = Get-TargetRebootBlocker -Session $session -Diagnostics $diagnostics
+  if ($blocker) {
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $blocker.RebootRequired -ErrorText $blocker.Detail
+  }
+
   try {
     $readDirectory = {
       $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
@@ -1478,9 +1501,10 @@ function Invoke-InstallPhase {
     return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
   }
 
-  if (Test-TargetPendingReboot -Session $session -Diagnostics $diagnostics) {
+  $blocker = Get-TargetRebootBlocker -Session $session -Diagnostics $diagnostics
+  if ($blocker) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-    return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'A reboot is pending on the target. Reboot it and re-run before installing.'
+    return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $blocker.RebootRequired -ErrorText $blocker.Detail
   }
 
   if (-not (Test-MediaReachable -Session $session -Diagnostics $diagnostics)) {
