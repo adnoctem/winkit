@@ -280,7 +280,16 @@ finally {
 if ($DryRun) { Write-Log -Message "`nDRY RUN COMPLETE - no changes were made" -Color Yellow }
 elseif ($anyChanges) { Write-Log -Message "`nBrowser policy settings have been processed." -Color Green }
 else { Write-Log -Message "`nAll registry values were already at the desired target - nothing to do." -Color Green }
-$_operationResults = @(ConvertTo-RegistrySettingResult -Settings $browserSettings -Undo:$Undo -DryRun:$DryRun)
+$_operationResults = @(
+  foreach ($entry in $browserSettings) {
+    if (-not $Undo -and $null -eq $entry.Preferred) {
+      New-OperationResult -Target "$($entry.Path)\$($entry.Name)" -Source 'Registry' -Action 'SetValue' -Status 'Skipped' -SkippedReason 'NotConfigured'
+    }
+    else {
+      ConvertTo-RegistrySettingResult -Settings $entry -Undo:$Undo -DryRun:$DryRun
+    }
+  }
+)
 $_operationLog = Write-OperationResultLog -Results $_operationResults -ScriptName 'Configure-BrowserPolicies' -Name 'winkit'
 if ($_operationLog) {
   Write-Log -Message "Operation log: $_operationLog" -Color Gray
