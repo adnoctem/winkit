@@ -26,7 +26,7 @@
 
   Phases:
 
-    Validate - Domain-joined check, pending-reboot detection, .NET version,
+    Validate - Domain membership, supported forest functional level, pending reboot, .NET version,
                media reachability, disk space, group-membership advisories,
                feature/installer inventory. Best-effort local validation: there
                is no equivalent of Test-ADDSForestInstallation for Exchange.
@@ -87,6 +87,8 @@
   Exchange version/CU. Selects the versioned data table (Windows features,
   minimum .NET, license-acceptance flag, prerequisite installer sources).
   Select 2019-CU14 (the default) or SE-CU1. Stage the matching CU media on the target.
+  Both profiles support the Windows Server 2012 R2 and 2016 forest functional levels.
+  Validation stops if the member server's forest level is unsupported or cannot be read.
   SE-CU1 uses the x64 Visual C++ v14 runtime. Mailbox Setup installs its Windows
   components and requires IIS URL Rewrite. UCMA is specific to the older CU14 profile.
   For a licensed SE installation, use a CU1-or-later SE product key.
@@ -225,6 +227,8 @@ function Get-ExchangePrerequisiteProfile {
 
   $urlRewrite = 'https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/rewrite_amd64_en-US.msi'
   $profileData = @{
+    # https://learn.microsoft.com/en-us/exchange/plan-and-deploy/supportability-matrix#supported-active-directory-environments
+    SupportedForestLevels  = @(6, 7)
     MinimumDotNetRelease   = 528040
     LicenseFlag            = '/IAcceptExchangeServerLicenseTerms_DiagnosticDataOFF'
     PrepareFeatures        = @()
@@ -999,6 +1003,50 @@ function Invoke-RebootTarget {
 # Phase: Validate
 # ---------------------------------------------------------------------------
 
+function Get-TargetForestFunctionalLevel {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory = $true)]
+    $Session,
+
+    [Parameter(Mandatory = $true)]
+    [string]
+    $MemberDomain
+  )
+
+  $queryRootDse = {
+    param($domain)
+    # AD exposes this RootDSE attribute before bind. Read it on the target
+    # without requiring RSAT or delegating the operator's WinRM credentials.
+    Add-Type -AssemblyName System.DirectoryServices.Protocols -ErrorAction Stop
+    $ldap = [System.DirectoryServices.Protocols.LdapConnection]::new($domain)
+    try {
+      $ldap.AuthType = [System.DirectoryServices.Protocols.AuthType]::Anonymous
+      $ldap.AutoBind = $false
+      $ldap.SessionOptions.ProtocolVersion = 3
+      $ldap.Timeout = [timespan]::FromSeconds(15)
+      $request = [System.DirectoryServices.Protocols.SearchRequest]::new(
+        '', '(objectClass=*)', [System.DirectoryServices.Protocols.SearchScope]::Base, @('forestFunctionality')
+      )
+      $response = $ldap.SendRequest($request)
+      $attribute = $response.Entries[0].Attributes['forestFunctionality']
+      if ($null -ne $attribute -and $attribute.Count -eq 1) {
+        $attribute.GetValues([string])[0]
+      }
+    }
+    finally {
+      $ldap.Dispose()
+    }
+  }
+
+  $rawLevel = Invoke-Command -Session $Session -ScriptBlock $queryRootDse -ArgumentList $MemberDomain -ErrorAction Stop
+  $level = 0
+  if (-not [int]::TryParse($rawLevel, [ref]$level) -or $level -lt 0) {
+    throw 'The domain controller did not return a valid forestFunctionality value.'
+  }
+  return $level
+}
+
 function Invoke-ValidatePhase {
   [CmdletBinding(SupportsShouldProcess = $true)]
   param()
@@ -1065,6 +1113,36 @@ function Invoke-ValidatePhase {
   }
 
   Add-OperationResult -Results $diagnostics -Target $Server -Source 'Exchange' -Action 'Validate' -Status 'Completed' -Detail "Target is domain-joined ($($system.Domain))."
+
+  $forestLevelNames = @{
+    6  = 'Windows Server 2012 R2'
+    7  = 'Windows Server 2016'
+    10 = 'Windows Server 2025'
+  }
+  try {
+    $level = Get-TargetForestFunctionalLevel -Session $session -MemberDomain $system.Domain
+    $observed = "level $level"
+    if ($forestLevelNames.ContainsKey($level)) {
+      $observed = "$($forestLevelNames[$level]) ($observed)"
+    }
+    $detail = "The forest containing '$($system.Domain)' uses $observed."
+    $supported = $level -in $exchangeProfile.SupportedForestLevels
+    if (-not $supported) {
+      $allowed = $forestLevelNames[$exchangeProfile.SupportedForestLevels] -join ', '
+      $detail += " Supported forest functional levels for ${ExchangeVersion}: $allowed."
+    }
+  }
+  catch {
+    $supported = $false
+    $detail = "Could not determine the forest functional level for '$($system.Domain)': $(Get-RedactedError $_)"
+  }
+
+  $status = if ($supported) { 'Completed' } else { 'Failed' }
+  Add-OperationResult -Results $diagnostics -Target 'ForestFunctionalLevel' -Source 'Exchange' -Action 'Validate' -Status $status -Detail $detail
+  if (-not $supported) {
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
+  }
 
   if (-not $system.DotNetRelease -or $system.DotNetRelease -lt $exchangeProfile.MinimumDotNetRelease) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue

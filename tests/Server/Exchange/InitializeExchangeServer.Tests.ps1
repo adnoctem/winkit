@@ -104,6 +104,68 @@ Describe 'Exchange setup profiles' {
     }
   }
 
+  Context 'forest functional level preflight' {
+    BeforeEach {
+      Mock Test-RemoteHostReachability { @{ Channels = @() } }
+      Mock Invoke-Command -RemoveParameterType Session { throw 'Unexpected remote call' }
+      Mock Invoke-Command -RemoveParameterType Session -ParameterFilter { -not $ArgumentList } -MockWith {
+        @{
+          DomainRole       = 3
+          Domain           = 'child.example.test'
+          DotNetRelease    = 533509
+          FreeGigabytes    = 60
+          SchemaAdmins     = $true
+          EnterpriseAdmins = $true
+        }
+      }
+      Mock Invoke-Command -RemoveParameterType Session -ParameterFilter { $ArgumentList -and $ArgumentList[0] -eq 'child.example.test' } -MockWith {
+        $script:forestAttribute
+      }
+      Mock Invoke-Command -RemoveParameterType Session -ParameterFilter { $ArgumentList -and $ArgumentList[0] -is [array] } -MockWith {
+        @{ Missing = @() }
+      }
+    }
+
+    It 'accepts level <level> for <version> <role>' -TestCases @(
+      @{ level = '6'; version = '2019-CU14'; role = 'ManagementTools' }
+      @{ level = '7'; version = '2019-CU14'; role = 'ManagementTools' }
+      @{ level = '6'; version = 'SE-CU1'; role = 'Full' }
+      @{ level = '7'; version = 'SE-CU1'; role = 'ManagementTools' }
+    ) {
+      $script:forestAttribute = $level
+      $script:Mode = $role
+      $script:ExchangeVersion = $version
+      $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $version -Mode $role
+
+      $result = Invoke-ValidatePhase
+
+      $result.success | Should -BeTrue
+      ($result.diagnostics | Where-Object Target -eq 'ForestFunctionalLevel').Status | Should -Be 'Completed'
+      Should -Invoke Test-MediaReachable -Exactly -Times 1
+    }
+
+    It 'stops validation for <case> with a specific forest diagnostic' -TestCases @(
+      @{ case = 'Server 2025'; value = '10'; message = 'Windows Server 2025 \(level 10\)'; version = 'SE-CU1' }
+      @{ case = 'an older forest'; value = '5'; message = 'level 5'; version = '2019-CU14' }
+      @{ case = 'an unrecognized future level'; value = '11'; message = 'level 11'; version = 'SE-CU1' }
+      @{ case = 'a missing attribute'; value = $null; message = 'Could not determine'; version = 'SE-CU1' }
+      @{ case = 'a malformed attribute'; value = 'unknown'; message = 'Could not determine'; version = 'SE-CU1' }
+    ) {
+      $script:Mode = 'Full'
+      $script:ExchangeVersion = $version
+      $script:forestAttribute = $value
+      $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $version -Mode $Mode
+
+      $result = Invoke-ValidatePhase
+
+      $result.success | Should -BeFalse
+      $result.error | Should -Match $message
+      ($result.diagnostics | Where-Object Target -eq 'ForestFunctionalLevel').Status | Should -Be 'Failed'
+      Should -Invoke Test-MediaReachable -Exactly -Times 0
+      Should -Invoke Remove-PSSession -Exactly -Times 1
+    }
+  }
+
   It 'requires explicit schema confirmation through the <label> entry point' -TestCases @(
     @{ label = 'legacy default'; options = @{}; expected = '2019-CU14' }
     @{ label = 'SE'; options = @{ ExchangeVersion = 'SE-CU1' }; expected = 'SE-CU1' }
