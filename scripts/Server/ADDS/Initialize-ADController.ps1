@@ -29,7 +29,7 @@
                (NETBIOS\Administrator, same password as the pre-promotion
                local administrator).
 
-  Without -Phase every phase runs in order. -Phase runs only the named phase
+  Without -Phase every phase runs in order until one fails. -Phase runs only the named phase
   (intended for crash recovery); combine -Phase <name> -Finish to resume the
   remaining phases through the end of the run.
 
@@ -1065,13 +1065,8 @@ $domainCredential = New-Object System.Management.Automation.PSCredential("$Domai
 Write-Log -Message "Target: $Server | Domain: $DomainName | NetBIOS: $DomainNetbiosName | Phases: $($phasesToRun -join ', ')" -Color Cyan
 
 $overallSuccess = $true
-$abort = $false
 
 foreach ($phaseName in $phasesToRun) {
-  if ($abort) {
-    break
-  }
-
   $envelope = $null
   try {
     switch ($phaseName) {
@@ -1080,14 +1075,6 @@ foreach ($phaseName in $phasesToRun) {
       }
       'Promote' {
         $envelope = Invoke-PromotePhase
-        if ($envelope.success -and ('Verify' -in $phasesToRun)) {
-          $rebootEnvelope = Invoke-RebootTarget -DomainCredential $domainCredential
-          $rebootEnvelope | Write-Output
-          if (-not $rebootEnvelope.success) {
-            $overallSuccess = $false
-            $abort = $true
-          }
-        }
       }
       'Verify' {
         $envelope = Invoke-VerifyPhase
@@ -1101,12 +1088,19 @@ foreach ($phaseName in $phasesToRun) {
     $envelope = Write-PhaseEnvelope -PhaseName $phaseName -Success $false -StartedAt (Get-Date).ToUniversalTime().ToString('o') -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $errorText
   }
 
-  if ($envelope) {
-    $envelope | Write-Output
+  $envelope | Write-Output
+  if (-not $envelope.success) {
+    $overallSuccess = $false
+    break
   }
 
-  if ($envelope -and -not $envelope.success) {
-    $overallSuccess = $false
+  if ($phaseName -eq 'Promote' -and $envelope.rebootRequired -and ('Verify' -in $phasesToRun)) {
+    $rebootEnvelope = Invoke-RebootTarget -DomainCredential $domainCredential
+    $rebootEnvelope | Write-Output
+    if (-not $rebootEnvelope.success) {
+      $overallSuccess = $false
+      break
+    }
   }
 }
 
