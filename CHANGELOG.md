@@ -1,3 +1,13 @@
+## [3.5.6](https://github.com/adnoctem/winkit/compare/v3.5.5...v3.5.6) (2026-12-13)
+
+### Bug Fixes
+
+* **scripts:** honor PSD1 package groups during bloatware cleanup ([f96522c](https://github.com/adnoctem/winkit/commit/f96522ca32279b92ff1bb9b45edbd5b785bc7753))
+* **scripts:** recognize an installed but unconfigured AD DS role ([bab3a42](https://github.com/adnoctem/winkit/commit/bab3a4293b405fc0a161ce5f6b93c52709d1efa2))
+* **scripts:** report DC diagnostic outcomes accurately ([833c67e](https://github.com/adnoctem/winkit/commit/833c67e73d782d72fbc5c57c265c1d91539f17ed))
+* **scripts:** stop DC provisioning at a failed phase ([9f7d5b3](https://github.com/adnoctem/winkit/commit/9f7d5b36795cdb39316f51c72fbd6dc63abca447))
+* **scripts:** verify the first DC restart over WinRM ([5bb90ec](https://github.com/adnoctem/winkit/commit/5bb90ec4c4051b7cfacd9c24e465eb46ccd3feda))
+
 ## [3.5.5](https://github.com/adnoctem/winkit/compare/v3.5.4...v3.5.5) (2026-12-13)
 
 ### Bug Fixes
