@@ -3,7 +3,7 @@
 
 <#
 .SYNOPSIS
-  Installs Exchange Server 2019 (Mailbox role or Management Tools only) on a
+  Installs Exchange Server 2019 or Subscription Edition (Mailbox or Management Tools) on a
   domain-joined Windows Server via WinRM.
 
 .DESCRIPTION
@@ -35,8 +35,7 @@
                invocation is wrapped with a hard timeout and synthesized from
                exit code + ExchangeSetup.log tail.
     Install  - Windows feature install (versioned per Exchange CU), controlled
-               reboot if required, prerequisite installers (VC++ 2012/2013,
-               URL Rewrite, UCMA 4.0 from the media), then Setup.exe
+               reboot if required, prerequisite installers for the selected CU and role, then Setup.exe
                /Mode:Install. Setup.exe is re-runnable after failure - rely on
                its built-in resume behavior; do not manufacture state
                detection that the installer already provides.
@@ -87,8 +86,10 @@
 .PARAMETER ExchangeVersion
   Exchange version/CU. Selects the versioned data table (Windows features,
   minimum .NET, license-acceptance flag, prerequisite installer sources).
-  Only 2019-CU14 is populated; add entries deliberately when targeting a new
-  CU - do not assume the table stays current.
+  Select 2019-CU14 (the default) or SE-CU1. Stage the matching CU media on the target.
+  SE-CU1 uses the x64 Visual C++ v14 runtime. Mailbox Setup installs its Windows
+  components and requires IIS URL Rewrite. UCMA is specific to the older CU14 profile.
+  For a licensed SE installation, use a CU1-or-later SE product key.
 
 .PARAMETER Phase
   Run only the named phase. Defaults to running all phases in order.
@@ -124,6 +125,10 @@
 .EXAMPLE
   PS> ./Initialize-ExchangeServer.ps1 -Server 192.0.2.11 -Credential $domainAdmin -Mode Full -DomainName company.com -OrganizationName 'AdNoctem' -ExchangeMediaPath '\\fileserver\media\Exchange2019CU14\Setup.exe' -ConfirmSchemaExtension -Phase Install -Finish
   Resumes a crashed run at the Install phase and continues through Verify.
+
+.EXAMPLE
+  PS> ./Initialize-ExchangeServer.ps1 -Server EX01 -Credential $domainAdmin -Mode Full -ExchangeVersion SE-CU1 -DomainName winkit.test -OrganizationName WinkitLab -ExchangeMediaPath 'D:\Setup.exe' -Phase Validate
+  Checks the member server and staged Exchange SE CU1 media before forest preparation.
 
 .LINK
   https://github.com/adnoctem/winkit
@@ -169,8 +174,9 @@ param (
   [string]$ExchangeMediaPath,
 
   [Parameter(Mandatory = $false)]
-  [ValidateSet('2019-CU14')]
-  [string]$ExchangeVersion = '2019-CU14',
+  [ValidateSet('2019-CU14', 'SE-CU1')]
+  [string]
+  $ExchangeVersion = '2019-CU14',
 
   [Parameter(Mandatory = $false)]
   [ValidateSet('Validate', 'Prepare', 'Install', 'Verify')]
@@ -203,11 +209,36 @@ Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
 # CU instead of hardcoding values into the phase code.
 # ---------------------------------------------------------------------------
 
-$exchangeProfiles = @{
-  '2019-CU14' = @{
-    MinimumDotNetRelease = 528040
-    LicenseFlag          = '/IAcceptExchangeServerLicenseTerms_DiagnosticDataOFF'
-    WindowsFeatures      = @(
+function Get-ExchangePrerequisiteProfile {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('2019-CU14', 'SE-CU1')]
+    [string]
+    $Version,
+
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('ManagementTools', 'Full')]
+    [string]
+    $Mode
+  )
+
+  $urlRewrite = 'https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/rewrite_amd64_en-US.msi'
+  $profileData = @{
+    MinimumDotNetRelease   = 528040
+    LicenseFlag            = '/IAcceptExchangeServerLicenseTerms_DiagnosticDataOFF'
+    PrepareFeatures        = @()
+    SetupWindowsComponents = $false
+    RequiresUcma           = $false
+    Roles                  = @{
+      ManagementTools = 'ManagementTools'
+      Full            = 'Mailbox'
+    }
+  }
+
+  if ($Version -eq '2019-CU14') {
+    $profileData.RequiresUcma = $Mode -eq 'Full'
+    $profileData.WindowsFeatures = @(
       'Server-Media-Foundation',
       'NET-Framework-45-Features',
       'RPC-over-HTTP-proxy',
@@ -241,16 +272,29 @@ $exchangeProfiles = @{
       'Windows-Identity-Foundation',
       'RSAT-ADDS'
     )
-    PrereqInstallers     = @{
+    $profileData.PrereqInstallers = @{
       VCRedist2012x64 = 'https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe'
       VCRedist2013x64 = 'https://aka.ms/highdpimfc2013x64enu'
-      UrlRewrite      = 'https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/rewrite_amd64_en-US.msi'
+      UrlRewrite      = $urlRewrite
     }
-    Roles                = @{
-      ManagementTools = 'ManagementTools'
-      Full            = 'Mailbox'
-    }
+    return $profileData
   }
+
+  # https://learn.microsoft.com/en-us/exchange/plan-and-deploy/prerequisites
+  $profileData.PrereqInstallers = @{
+    VCRedistV14x64 = 'https://aka.ms/vc14/vc_redist.x64.exe'
+  }
+  if ($Mode -eq 'Full') {
+    $profileData.PrepareFeatures = @('RSAT-ADDS')
+    # IIS must exist for the URL Rewrite MSI. Setup selects the remaining Mailbox components.
+    $profileData.WindowsFeatures = @('RSAT-ADDS', 'Web-Server')
+    $profileData.PrereqInstallers.UrlRewrite = $urlRewrite
+    $profileData.SetupWindowsComponents = $true
+  }
+  else {
+    $profileData.WindowsFeatures = @('Web-Mgmt-Console', 'Web-Metabase')
+  }
+  return $profileData
 }
 
 # ---------------------------------------------------------------------------
@@ -653,7 +697,7 @@ function Install-ExchangeFeature {
       $rebootRequired = $false
       if ($missing.Count -gt 0) {
         $installResult = Install-WindowsFeature -Name ($missing | ForEach-Object { $_.Name }) -Confirm:$false -ErrorAction Stop
-        $rebootRequired = [bool]$installResult.RestartNeeded
+        $rebootRequired = ($installResult.RestartNeeded -eq 'Yes')
       }
       $stillMissing = @(Get-WindowsFeature -Name $names | Where-Object { -not $_.Installed } | ForEach-Object { $_.Name })
       [pscustomobject]@{
@@ -818,8 +862,13 @@ function Invoke-PrereqInstaller {
       $installerScript = {
         param($directory, $file)
         $installer = Join-Path $directory $file
-        $argumentList = if ($file -like '*.msi') { @('/quiet', '/norestart') } else { @('/install', '/quiet', '/norestart') }
-        $process = Start-Process -FilePath $installer -ArgumentList $argumentList -Wait -PassThru -NoNewWindow -ErrorAction Stop
+        $executable = $installer
+        $argumentList = @('/install', '/quiet', '/norestart')
+        if ($file -like '*.msi') {
+          $executable = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+          $argumentList = @('/i', ('"{0}"' -f $installer), '/quiet', '/norestart')
+        }
+        $process = Start-Process -FilePath $executable -ArgumentList $argumentList -Wait -PassThru -NoNewWindow -ErrorAction Stop
         [pscustomobject]@{ ExitCode = $process.ExitCode }
       }
 
@@ -956,7 +1005,6 @@ function Invoke-ValidatePhase {
 
   $startedAt = (Get-Date).ToUniversalTime().ToString('o')
   $diagnostics = New-Object System.Collections.ArrayList
-  $exchangeProfile = $exchangeProfiles[$ExchangeVersion]
 
   $session = New-TargetSession -SessionCredential $Credential -Diagnostics $diagnostics
   if (-not $session) {
@@ -1025,8 +1073,8 @@ function Invoke-ValidatePhase {
   }
   Add-OperationResult -Results $diagnostics -Target '.NET Framework' -Source 'Exchange' -Action 'Validate' -Status 'Completed' -Detail "Release $($system.DotNetRelease) meets the minimum."
 
-  if ($system.FreeGigabytes -lt 20) {
-    Add-OperationResult -Results $diagnostics -Target 'C:' -Source 'Exchange' -Action 'Validate' -Status 'Warn' -Detail "Free space: $($system.FreeGigabytes) GB - below the recommended 20 GB."
+  if ($system.FreeGigabytes -lt 30) {
+    Add-OperationResult -Results $diagnostics -Target 'C:' -Source 'Exchange' -Action 'Validate' -Status 'Warn' -Detail "Free space: $($system.FreeGigabytes) GB - Exchange requires 30 GB free on the installation drive."
   }
   else {
     Add-OperationResult -Results $diagnostics -Target 'C:' -Source 'Exchange' -Action 'Validate' -Status 'Completed' -Detail "Free space: $($system.FreeGigabytes) GB."
@@ -1046,7 +1094,7 @@ function Invoke-ValidatePhase {
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Exchange media not reachable from the target at $ExchangeMediaPath. Stage Setup.exe on an SMB share or pre-mounted ISO reachable from the target; it is never transferred over WinRM."
   }
 
-  if ($Mode -eq 'Full') {
+  if ($exchangeProfile.RequiresUcma) {
     $ucmaPath = Join-Path (Split-Path $ExchangeMediaPath -Parent) 'UCMARedist\UcmaRuntimeSetup.exe'
     $pathExistsScript = {
       param($path)
@@ -1064,11 +1112,14 @@ function Invoke-ValidatePhase {
     }
   }
   $featureState = Invoke-Command -Session $session -ArgumentList (, $exchangeProfile.WindowsFeatures) -ScriptBlock $featureInventoryScript -ErrorAction SilentlyContinue
-  if ($featureState -and $featureState.Missing.Count -gt 0) {
+  if (-not $featureState) {
+    Add-OperationResult -Results $diagnostics -Target 'WindowsFeatures' -Source 'ExchangePrereq' -Action 'Validate' -Status 'Warn' -Detail 'Could not inventory Windows features on the target.'
+  }
+  elseif ($featureState.Missing.Count -gt 0) {
     Add-OperationResult -Results $diagnostics -Target 'WindowsFeatures' -Source 'ExchangePrereq' -Action 'Validate' -Status 'Warn' -Detail ("$($featureState.Missing.Count) feature(s) not yet installed: {0}" -f ($featureState.Missing -join ', '))
   }
   else {
-    Add-OperationResult -Results $diagnostics -Target 'WindowsFeatures' -Source 'ExchangePrereq' -Action 'Validate' -Status 'Completed' -Detail 'All required Windows features present.'
+    Add-OperationResult -Results $diagnostics -Target 'WindowsFeatures' -Source 'ExchangePrereq' -Action 'Validate' -Status 'Completed' -Detail 'All Windows features checked by this profile are present.'
   }
 
   Remove-PSSession -Session $session -ErrorAction SilentlyContinue
@@ -1085,7 +1136,6 @@ function Invoke-PreparePhase {
 
   $startedAt = (Get-Date).ToUniversalTime().ToString('o')
   $diagnostics = New-Object System.Collections.ArrayList
-  $exchangeProfile = $exchangeProfiles[$ExchangeVersion]
 
   if ($Mode -eq 'ManagementTools') {
     Add-OperationResult -Results $diagnostics -Target 'Preparation' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Skipped' -Detail 'ManagementTools mode does not run schema/AD/domain preparation stages.'
@@ -1105,6 +1155,19 @@ function Invoke-PreparePhase {
   if (-not (Test-MediaReachable -Session $session -Diagnostics $diagnostics)) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Exchange media not reachable from the target at $ExchangeMediaPath."
+  }
+
+  if ($exchangeProfile.PrepareFeatures -and -not $WhatIfPreference) {
+    if (-not $PSCmdlet.ShouldProcess($Server, 'Ensure RSAT-ADDS is installed before preparing Active Directory')) {
+      Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+      return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The Active Directory preparation prerequisites were declined.'
+    }
+
+    $features = Install-ExchangeFeature -Session $session -Features $exchangeProfile.PrepareFeatures -Diagnostics $diagnostics
+    if (-not $features.Success -or $features.RebootRequired) {
+      Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+      return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $features.RebootRequired -ErrorText 'RSAT-ADDS must be fully installed before forest preparation. Review the feature result, then resume at Prepare.'
+    }
   }
 
   $licenseFlag = $exchangeProfile.LicenseFlag
@@ -1141,7 +1204,6 @@ function Invoke-InstallPhase {
 
   $startedAt = (Get-Date).ToUniversalTime().ToString('o')
   $diagnostics = New-Object System.Collections.ArrayList
-  $exchangeProfile = $exchangeProfiles[$ExchangeVersion]
   $licenseFlag = $exchangeProfile.LicenseFlag
   $rebootRequired = $false
 
@@ -1205,7 +1267,7 @@ function Invoke-InstallPhase {
     return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Prerequisite installer failed. Fix the cause and re-run with -Phase Install -Finish.'
   }
 
-  if ($Mode -eq 'Full') {
+  if ($exchangeProfile.RequiresUcma) {
     $ucmaPath = Join-Path (Split-Path $ExchangeMediaPath -Parent) 'UCMARedist\UcmaRuntimeSetup.exe'
     $ucmaOk = Invoke-UcmaInstall -Session $session -InstallerPath $ucmaPath -Diagnostics $diagnostics
     if (-not $ucmaOk) {
@@ -1216,7 +1278,10 @@ function Invoke-InstallPhase {
 
   $role = $exchangeProfile.Roles[$Mode]
   $setupArgs = @('/Mode:Install', "/Roles:$role", $licenseFlag)
-  if ($Mode -eq 'Full') {
+  if ($exchangeProfile.SetupWindowsComponents) {
+    $setupArgs += '/InstallWindowsComponents'
+  }
+  elseif ($Mode -eq 'Full') {
     $setupArgs += "/OrganizationName:`"$OrganizationName`""
   }
 
@@ -1343,7 +1408,7 @@ else {
   $phasesToRun = @($phaseOrder)
 }
 
-$licenseFlag = $exchangeProfiles[$ExchangeVersion].LicenseFlag
+$exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
 
 Write-Log -Message "Target: $Server | Domain: $DomainName | Mode: $Mode | Version: $ExchangeVersion | Phases: $($phasesToRun -join ', ')" -Color Cyan
 
