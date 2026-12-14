@@ -56,9 +56,44 @@ mounted Setup path. The confirmation switch authorizes a forest-wide schema chan
 ```
 
 For remote preparation, `-PreparationConfigurationName` selects an existing WinRM endpoint whose execution identity can authenticate to AD
-and run Exchange Setup. Prepare checks directory access before installing prerequisites or launching Setup. After successful preparation,
-resume provisioning on the Mailbox server with `-Phase Install -Finish`.
+and run Exchange Setup. Prepare checks directory access before installing prerequisites or launching Setup.
 [Microsoft's preparation requirements](https://learn.microsoft.com/en-us/exchange/plan-and-deploy/prepare-ad-and-domains)
+
+## Stage prerequisites and install Exchange SE CU1
+
+Use this split workflow if Setup cannot authenticate to AD through the remote session. Complete Validate and Prepare first. Join the Mailbox
+server to the domain and mount the CU1 DVD as `D:` before running these commands. From the installed toolkit on the management computer with
+Internet access, stage the Microsoft prerequisites. The prerequisite phase can restart the server to finish adding features.
+
+```powershell
+$remote = @{
+  Server            = 'ex01.corp.example.com'
+  Credential        = Get-Credential
+  Mode              = 'Full'
+  DomainName        = 'corp.example.com'
+  OrganizationName  = 'Contoso'
+  ExchangeMediaPath = 'D:\Setup.exe'
+  ExchangeVersion   = 'SE-CU1'
+}
+.\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 @remote -Phase Install -PrerequisitesOnly
+```
+
+Continue only after staging succeeds. If the result requests a reboot, restart the Mailbox server first. From the installed toolkit on that
+server, use an elevated domain sign-in with Exchange installation rights and local WinRM enabled. The following command accepts the Exchange
+license with diagnostic data sharing off. It checks the domain and prepared organization and runs unattended Mailbox Setup under the current
+identity. It makes no prerequisite downloads. Keep the session open until it finishes.
+
+```powershell
+.\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 -LocalInstall -ExchangeVersion SE-CU1 `
+  -DomainName 'corp.example.com' -OrganizationName 'Contoso' -ExchangeMediaPath 'D:\Setup.exe'
+```
+
+If Setup stops or times out, check `C:\ExchangeSetupLogs\ExchangeSetup.log` before retrying. Preserve any Setup recovery markers. After
+success and the required restart, return to the management computer and verify with the same parameters.
+
+```powershell
+.\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 @remote -Phase Verify
+```
 
 ## Back up and restore DHCP
 

@@ -75,6 +75,16 @@
   computer. The local WinRM session uses the signed-in operator's network token
   to contact AD. Mount the Exchange media on that computer.
 
+.PARAMETER PrerequisitesOnly
+  With -Phase Install -Mode Full -ExchangeVersion SE-CU1, install prerequisites
+  remotely and stop before Setup. Restart if requested before local installation.
+
+.PARAMETER LocalInstall
+  Run only the SE CU1 Mailbox setup on the member server after staging
+  prerequisites and completing Prepare. Use an elevated domain sign-in
+  with Exchange installation rights and explicitly select -ExchangeVersion SE-CU1.
+  Accepts the Exchange license with diagnostic data sharing off.
+
 .PARAMETER PreparationConfigurationName
   Existing WinRM endpoint on the target configured to run with the directory
   rights required by Exchange Setup. Applies only to remote Prepare.
@@ -142,8 +152,11 @@
 
 .EXAMPLE
   PS> ./Initialize-ExchangeServer.ps1 -LocalPrepare -ExchangeVersion SE-CU1 -DomainName winkit.test -OrganizationName WinkitLab -ExchangeMediaPath 'D:\Setup.exe' -ConfirmSchemaExtension
-  Runs all three AD preparation steps from the signed-in domain administrator's
-  elevated console. Resume the remote workflow with -Phase Install -Finish.
+  Runs AD preparation from the signed-in domain administrator's elevated console.
+
+.EXAMPLE
+  PS> ./Initialize-ExchangeServer.ps1 -LocalInstall -ExchangeVersion SE-CU1 -DomainName corp.example.com -OrganizationName Contoso -ExchangeMediaPath 'D:\Setup.exe'
+  Runs unattended Mailbox Setup under the signed-in domain identity after preparation and prerequisite staging.
 
 .EXAMPLE
   PS> ./Initialize-ExchangeServer.ps1 -Server EX01 -Credential $domainAdmin -Mode Full -ExchangeVersion SE-CU1 -DomainName winkit.test -OrganizationName WinkitLab -ExchangeMediaPath 'D:\Setup.exe' -Phase Validate
@@ -185,6 +198,14 @@ param (
   [Parameter(Mandatory = $true, ParameterSetName = 'LocalPrepare')]
   [switch]
   $LocalPrepare,
+
+  [Parameter(Mandatory = $true, ParameterSetName = 'LocalInstall')]
+  [switch]
+  $LocalInstall,
+
+  [Parameter(ParameterSetName = 'Remote')]
+  [switch]
+  $PrerequisitesOnly,
 
   [Parameter(ParameterSetName = 'Remote')]
   [ValidateNotNullOrEmpty()]
@@ -615,7 +636,7 @@ function Test-MediaReachable {
 
 function Invoke-SetupExeStep {
   <#
-    Runs one Setup.exe invocation remotely with a hard timeout and synthesizes
+    Runs one Setup.exe invocation with a polling deadline and synthesizes
     the result from exit code plus the ExchangeSetup.log tail. Setup.exe is a
     native installer, not a cmdlet: the log is the actual source of truth for
     anything beyond bare success/failure.
@@ -634,6 +655,9 @@ function Invoke-SetupExeStep {
     [Parameter(Mandatory = $true)]
     [string]$StepName,
 
+    [switch]
+    $RunLocally,
+
     [Parameter(Mandatory = $true)]
     [System.Collections.ArrayList]$Diagnostics
   )
@@ -643,9 +667,13 @@ function Invoke-SetupExeStep {
     return [pscustomobject]@{ Success = $true; ExitCode = $null; LogExcerpt = '' }
   }
 
-  # Setup.exe runs inside a background job in the remote session so the
-  # orchestrator can poll with a visible progress bar and still harvest the
-  # exit code + log tail when the job finishes.
+  # Keep the job and all its probes in the same session. Local Mailbox Setup
+  # inherits the domain sign-in and can authenticate directly to AD.
+  $jobTarget = @{}
+  if (-not $RunLocally) {
+    $jobTarget.Session = $Session
+  }
+
   $setupJobScript = {
     param($setupPath, $setupArgs)
     $inner = {
@@ -691,7 +719,7 @@ function Invoke-SetupExeStep {
 
   $setupJobId = $null
   try {
-    $setupJobId = Invoke-Command -Session $Session -ArgumentList $SetupExe, $Arguments -ScriptBlock $setupJobScript -ErrorAction Stop
+    $setupJobId = Invoke-Command @jobTarget -ArgumentList $SetupExe, $Arguments -ScriptBlock $setupJobScript -ErrorAction Stop
   }
   catch {
     Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'ExchangeSetup' -Action 'Invoke' -Status 'Failed' -Detail (Get-RedactedError $_)
@@ -710,7 +738,7 @@ function Invoke-SetupExeStep {
   $setupTimedOut = $false
   while ($setupJobState -notin @('Completed', 'Failed', 'Missing')) {
     try {
-      $setupJobState = Invoke-Command -Session $Session -ArgumentList $setupJobId -ScriptBlock $setupJobStateScript -ErrorAction Stop
+      $setupJobState = Invoke-Command @jobTarget -ArgumentList $setupJobId -ScriptBlock $setupJobStateScript -ErrorAction Stop
     }
     catch {
       $setupJobState = 'Missing'
@@ -723,7 +751,9 @@ function Invoke-SetupExeStep {
       $setupTimedOut = $true
       break
     }
-    Start-Sleep -Seconds 15
+    if ($setupJobState -notin @('Completed', 'Failed', 'Missing')) {
+      Start-Sleep -Seconds 15
+    }
   }
   Write-Progress -Activity "Exchange Setup: $StepName" -Completed
 
@@ -749,10 +779,10 @@ function Invoke-SetupExeStep {
 
   $result = $null
   try {
-    $result = Invoke-Command -Session $Session -ArgumentList $setupJobId -ScriptBlock $harvestJobScript -ErrorAction Stop
+    $result = Invoke-Command @jobTarget -ArgumentList $setupJobId -ScriptBlock $harvestJobScript -ErrorAction Stop
   }
   catch {
-    Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'ExchangeSetup' -Action 'Invoke' -Status 'Failed' -Detail "Could not harvest the Setup.exe result from the remote job: $(Get-RedactedError $_)"
+    Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'ExchangeSetup' -Action 'Invoke' -Status 'Failed' -Detail "Could not harvest the Setup.exe result from the job: $(Get-RedactedError $_)"
     return [pscustomobject]@{ Success = $false; ExitCode = $null; LogExcerpt = '' }
   }
 
@@ -936,6 +966,7 @@ function Invoke-PrereqInstaller {
   $localWork = Join-Path $env:TEMP "winkit-exchange-prereqs-$(New-Guid)"
   $null = New-Item -Path $localWork -ItemType Directory -Force
   $overallSuccess = $true
+  $restartNeeded = $false
 
   try {
     foreach ($name in $Installers.Keys) {
@@ -990,6 +1021,9 @@ function Invoke-PrereqInstaller {
         break
       }
 
+      if ($installResult.ExitCode -eq 3010) {
+        $restartNeeded = $true
+      }
       if ($installResult.ExitCode -notin @(0, 3010)) {
         Add-OperationResult -Results $Diagnostics -Target $name -Source 'ExchangePrereq' -Action 'Install' -Status 'Failed' -Detail "Installer exited with code $($installResult.ExitCode)."
         $overallSuccess = $false
@@ -1003,7 +1037,10 @@ function Invoke-PrereqInstaller {
     Remove-Item -LiteralPath $localWork -Recurse -Force -ErrorAction SilentlyContinue
   }
 
-  [pscustomobject]@{ Success = $overallSuccess }
+  [pscustomobject]@{
+    Success        = $overallSuccess
+    RebootRequired = $restartNeeded
+  }
 }
 
 function Invoke-UcmaInstall {
@@ -1313,6 +1350,64 @@ function Invoke-ValidatePhase {
 # Phase: Prepare
 # ---------------------------------------------------------------------------
 
+function Get-ExchangeDirectoryQuery {
+  return {
+    $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+    if (-not $computer.PartOfDomain) {
+      throw 'The preparation computer must be a domain member.'
+    }
+
+    # Query the configuration partition with Setup's identity before changing the forest.
+    $auth = [DirectoryServices.AuthenticationTypes]'Secure, Signing, Sealing'
+    $root = [DirectoryServices.DirectoryEntry]::new("LDAP://$($computer.Domain)/RootDSE")
+    try {
+      $root.psbase.AuthenticationType = $auth
+      $root.psbase.RefreshCache([string[]]@('configurationNamingContext', 'dnsHostName'))
+      $config = $root.psbase.Properties['configurationNamingContext'].Value
+      $controller = $root.psbase.Properties['dnsHostName'].Value
+    }
+    finally {
+      $root.psbase.Dispose()
+    }
+    if (-not $config -or -not $controller) {
+      throw 'The domain controller did not return its configuration naming context.'
+    }
+
+    $configuration = [DirectoryServices.DirectoryEntry]::new("LDAP://$controller/$config")
+    $configuration.psbase.AuthenticationType = $auth
+    $search = [DirectoryServices.DirectorySearcher]::new($configuration)
+    try {
+      # Both bits identify an in-forest domain partition. Application partitions also have DNS names.
+      $search.Filter = '(&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=3)(!(enabled=FALSE)))'
+      $null = $search.PropertiesToLoad.Add('dnsRoot')
+      $search.PageSize = 100
+      $partitions = $search.FindAll()
+      try {
+        $domains = @(foreach ($partition in $partitions) {
+            $partition.Properties['dnsroot']
+          })
+      }
+      finally {
+        $partitions.Dispose()
+      }
+
+      $search.Filter = '(objectClass=msExchOrganizationContainer)'
+      $search.PropertiesToLoad.Clear()
+      $null = $search.PropertiesToLoad.Add('name')
+      $org = $search.FindOne()
+      [pscustomobject]@{
+        Controller   = $controller
+        Domains      = $domains
+        Organization = if ($org) { [string]$org.Properties['name'][0] }
+      }
+    }
+    finally {
+      $search.Dispose()
+      $configuration.psbase.Dispose()
+    }
+  }
+}
+
 function Invoke-PreparePhase {
   [CmdletBinding(SupportsShouldProcess = $true)]
   param()
@@ -1347,62 +1442,7 @@ function Invoke-PreparePhase {
   }
 
   try {
-    $readDirectory = {
-      $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
-      if (-not $computer.PartOfDomain) {
-        throw 'The preparation computer must be a domain member.'
-      }
-
-      # Query the configuration partition with Setup's identity before changing the forest.
-      $auth = [DirectoryServices.AuthenticationTypes]'Secure, Signing, Sealing'
-      $root = [DirectoryServices.DirectoryEntry]::new("LDAP://$($computer.Domain)/RootDSE")
-      try {
-        $root.psbase.AuthenticationType = $auth
-        $root.psbase.RefreshCache([string[]]@('configurationNamingContext', 'dnsHostName'))
-        $config = $root.psbase.Properties['configurationNamingContext'].Value
-        $controller = $root.psbase.Properties['dnsHostName'].Value
-      }
-      finally {
-        $root.psbase.Dispose()
-      }
-      if (-not $config -or -not $controller) {
-        throw 'The domain controller did not return its configuration naming context.'
-      }
-
-      $configuration = [DirectoryServices.DirectoryEntry]::new("LDAP://$controller/$config")
-      $configuration.psbase.AuthenticationType = $auth
-      $search = [DirectoryServices.DirectorySearcher]::new($configuration)
-      try {
-        # Both bits identify an in-forest domain partition. Application partitions also have DNS names.
-        $search.Filter = '(&(objectClass=crossRef)(systemFlags:1.2.840.113556.1.4.803:=3)(!(enabled=FALSE)))'
-        $null = $search.PropertiesToLoad.Add('dnsRoot')
-        $search.PageSize = 100
-        $partitions = $search.FindAll()
-        try {
-          $domains = @(foreach ($partition in $partitions) {
-              $partition.Properties['dnsroot']
-            })
-        }
-        finally {
-          $partitions.Dispose()
-        }
-
-        $search.Filter = '(objectClass=msExchOrganizationContainer)'
-        $search.PropertiesToLoad.Clear()
-        $null = $search.PropertiesToLoad.Add('name')
-        $org = $search.FindOne()
-        [pscustomobject]@{
-          Controller   = $controller
-          Domains      = $domains
-          Organization = if ($org) { [string]$org.Properties['name'][0] }
-        }
-      }
-      finally {
-        $search.Dispose()
-        $configuration.psbase.Dispose()
-      }
-    }
-    $directory = Invoke-Command -Session $session -ScriptBlock $readDirectory -ErrorAction Stop
+    $directory = Invoke-Command -Session $session -ScriptBlock (Get-ExchangeDirectoryQuery) -ErrorAction Stop
     if (-not $directory.Controller) {
       throw 'The preparation session returned no directory result.'
     }
@@ -1484,6 +1524,36 @@ function Invoke-PreparePhase {
 # Phase: Install
 # ---------------------------------------------------------------------------
 
+function Assert-LocalMailboxTarget {
+  param(
+    [Parameter(Mandatory = $true)]
+    $Session
+  )
+
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+  if ($PSSenderInfo -or -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run -LocalInstall from an elevated domain sign-in directly on the Mailbox server.'
+  }
+
+  $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+  if ($computer.DomainRole -ne 3 -or $computer.Domain -ne $DomainName -or $env:USERDOMAIN -eq $env:COMPUTERNAME) {
+    throw "Sign in with a domain account on a member server in '$DomainName'."
+  }
+
+  $level = Get-TargetForestFunctionalLevel -Session $Session -MemberDomain $computer.Domain
+  if ($level -notin $exchangeProfile.SupportedForestLevels) {
+    throw "Unsupported forest functional level $level for $ExchangeVersion."
+  }
+
+  $query = Get-ExchangeDirectoryQuery
+  $directory = & $query
+  if ($DomainName -notin $directory.Domains -or [string]::IsNullOrWhiteSpace($directory.Organization) -or
+    $directory.Organization -ne $OrganizationName) {
+    throw "Could not confirm the prepared organization '$OrganizationName' in '$DomainName'. Check Prepare before installing."
+  }
+}
+
 function Invoke-InstallPhase {
   [CmdletBinding(SupportsShouldProcess = $true)]
   param()
@@ -1493,12 +1563,25 @@ function Invoke-InstallPhase {
   $licenseFlag = $exchangeProfile.LicenseFlag
   $rebootRequired = $false
 
-  if (-not $PSCmdlet.ShouldProcess($Server, "Install Exchange $ExchangeVersion ($Mode) prerequisites and role")) {
+  $action = "Install Exchange $ExchangeVersion ($Mode) prerequisites and role"
+  if ($PrerequisitesOnly) {
+    $action = "Stage Exchange $ExchangeVersion prerequisites only"
+  }
+  elseif ($LocalInstall) {
+    $action = "Run local Exchange $ExchangeVersion Mailbox Setup"
+  }
+
+  if (-not $PSCmdlet.ShouldProcess($Server, $action)) {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'Exchange' -Action 'Install' -Status 'Skipped' -Detail 'WhatIf - install phase skipped.'
     return Write-PhaseEnvelope -PhaseName 'install' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
-  $session = New-TargetSession -SessionCredential $Credential -Diagnostics $diagnostics
+  if ($LocalInstall) {
+    $session = New-TargetSession -Loopback -Diagnostics $diagnostics
+  }
+  else {
+    $session = New-TargetSession -SessionCredential $Credential -Diagnostics $diagnostics
+  }
   if (-not $session) {
     return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
   }
@@ -1512,6 +1595,35 @@ function Invoke-InstallPhase {
   if (-not (Test-MediaReachable -Session $session -Diagnostics $diagnostics)) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Exchange media not reachable from the target at $ExchangeMediaPath."
+  }
+
+  if ($LocalInstall) {
+    try {
+      Assert-LocalMailboxTarget -Session $session
+      $launch = @{
+        RunLocally  = $true
+        Session     = $session
+        SetupExe    = $ExchangeMediaPath
+        Arguments   = @('/Mode:Install', '/Roles:Mailbox', $licenseFlag, '/InstallWindowsComponents')
+        StepName    = '/Mode:Install /Roles:Mailbox'
+        Diagnostics = $diagnostics
+      }
+      $step = Invoke-SetupExeStep @launch
+      if (-not $step.Success) {
+        throw 'Local Mailbox Setup did not confirm success. Review ExchangeSetup.log and the job status before retrying.'
+      }
+      return Write-PhaseEnvelope -PhaseName 'install' -Success $true -StartedAt $startedAt `
+        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
+    }
+    catch {
+      $detail = Get-RedactedError $_
+      Add-OperationResult -Results $diagnostics -Target $Server -Source 'ExchangeSetup' -Action 'Install' -Status 'Failed' -Detail $detail
+      return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt `
+        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
+    }
+    finally {
+      Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    }
   }
 
   $featureResult = Install-ExchangeFeature -Session $session -Features $exchangeProfile.WindowsFeatures -Diagnostics $diagnostics
@@ -1552,6 +1664,14 @@ function Invoke-InstallPhase {
   if (-not $prereqResult.Success) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Prerequisite installer failed. Fix the cause and re-run with -Phase Install -Finish.'
+  }
+
+  if ($PrerequisitesOnly) {
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    $detail = 'Prerequisites staged. Run -LocalInstall on the Mailbox server after completing Prepare and any required restart.'
+    Add-OperationResult -Results $diagnostics -Target $Server -Source 'ExchangePrereq' -Action 'Stage' -Status 'Completed' -Detail $detail
+    return Write-PhaseEnvelope -PhaseName 'install' -Success $true -StartedAt $startedAt `
+      -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired ([bool]$prereqResult.RebootRequired)
   }
 
   if ($exchangeProfile.RequiresUcma) {
@@ -1702,6 +1822,21 @@ if ($LocalPrepare) {
   $Server = $env:COMPUTERNAME
   $Mode = 'Full'
   $Phase = 'Prepare'
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'LocalInstall' -and -not $LocalInstall) {
+  throw 'Specify -LocalInstall to run the local installation.'
+}
+
+if ($LocalInstall) {
+  $Server = $env:COMPUTERNAME
+  $Mode = 'Full'
+  $Phase = 'Install'
+}
+
+if (($LocalInstall -or $PrerequisitesOnly) -and
+  ($Phase -ne 'Install' -or $Finish -or $Mode -ne 'Full' -or $ExchangeVersion -ne 'SE-CU1')) {
+  throw 'Select -ExchangeVersion SE-CU1 and either -LocalInstall or -Mode Full -Phase Install -PrerequisitesOnly without -Finish.'
 }
 
 if ($Phase) {

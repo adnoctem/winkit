@@ -27,6 +27,8 @@ Describe 'Exchange setup profiles' {
 
   BeforeEach {
     $script:LocalPrepare = $false
+    $script:LocalInstall = $false
+    $script:PrerequisitesOnly = $false
     Mock New-TargetSession {
       $null = $Diagnostics.Add('Connected to simulated server')
       return 'simulated session'
@@ -58,6 +60,81 @@ Describe 'Exchange setup profiles' {
     $result.Success | Should -BeFalse
     $result.LogExcerpt | Should -Match 'setup-output'
     $result.LogExcerpt | Should -Match 'setup-error'
+  }
+
+  It 'collects a native job locally without passing a remote session' {
+    Mock Start-Sleep { [Threading.Thread]::Sleep(100) }
+    $launch = @{
+      RunLocally  = $true
+      Session     = 'unused'
+      SetupExe    = $env:ComSpec
+      Arguments   = @('/d', '/c', 'echo local-output Exchange Server setup operation completed successfully & exit /b 0')
+      StepName    = 'Local output probe'
+      Diagnostics = [System.Collections.ArrayList]@('Local test')
+    }
+
+    $result = & $script:setupLauncher @launch
+    $result.Success | Should -BeTrue
+    $result.LogExcerpt | Should -Match 'local-output'
+  }
+
+  Context 'Split SE CU1 installation' {
+    BeforeEach {
+      $script:Mode = 'Full'
+      $script:ExchangeVersion = 'SE-CU1'
+      $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
+    }
+
+    It 'reports prerequisite restarts and stops before role installation' {
+      $script:PrerequisitesOnly = $true
+      Mock Invoke-PrereqInstaller { @{ Success = $true; RebootRequired = $true } }
+
+      $result = Invoke-InstallPhase
+      $result.success | Should -BeTrue
+      $result.rebootRequired | Should -BeTrue
+      Should -Invoke Invoke-PrereqInstaller -Exactly -Times 1
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+    }
+
+    It 'uses the current sign-in for local Mailbox Setup without repeating downloads' {
+      $script:LocalInstall = $true
+      Mock Assert-LocalMailboxTarget {}
+
+      (Invoke-InstallPhase).success | Should -BeTrue
+      Should -Invoke New-TargetSession -Exactly -Times 1 -ParameterFilter { $Loopback -and -not $SessionCredential }
+      Should -Invoke Assert-LocalMailboxTarget -Exactly -Times 1
+      Should -Invoke Invoke-PrereqInstaller -Exactly -Times 0
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 1 -ParameterFilter {
+        $RunLocally -and $Arguments -contains '/Mode:Install' -and $Arguments -contains '/Roles:Mailbox' -and
+        $Arguments -contains '/IAcceptExchangeServerLicenseTerms_DiagnosticDataOFF' -and
+        $Arguments -contains '/InstallWindowsComponents' -and -not ($Arguments -like '/OrganizationName*')
+      }
+      Should -Invoke Remove-PSSession -Exactly -Times 1
+    }
+
+    It 'stops before local Setup when the prepared organization cannot be confirmed' {
+      $script:LocalInstall = $true
+      Mock Assert-LocalMailboxTarget { throw 'Incorrect organization' }
+
+      $result = Invoke-InstallPhase
+      $result.success | Should -BeFalse
+      $result.error | Should -Match 'Incorrect organization'
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+      Should -Invoke Remove-PSSession -Exactly -Times 1
+    }
+
+    It 'rejects a combined prerequisite and finish request before connecting' {
+      $parameters = @{
+        Server            = $Server
+        Credential        = $Credential
+        Mode              = $Mode
+        DomainName        = $DomainName
+        OrganizationName  = $OrganizationName
+        ExchangeMediaPath = $ExchangeMediaPath
+        ExchangeVersion   = $ExchangeVersion
+      }
+      { & $entryPoint @parameters -Phase Install -PrerequisitesOnly -Finish } | Should -Throw '*without -Finish*'
+    }
   }
 
   It 'installs SE Mailbox with the v14 runtime and URL Rewrite before Setup adds remaining features' {
