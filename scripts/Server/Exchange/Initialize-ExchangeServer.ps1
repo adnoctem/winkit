@@ -1425,9 +1425,11 @@ function Invoke-PreparePhase {
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
   }
 
-  if ($directory.Organization -and $directory.Organization -ne $OrganizationName) {
+  # Remoting can deserialize a missing search result as a truthy object with an empty string value.
+  $existingOrganization = [string]$directory.Organization
+  if ($existingOrganization -and $existingOrganization -ne $OrganizationName) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-    $detail = "The forest contains Exchange organization '$($directory.Organization)'. The requested organization is '$OrganizationName'."
+    $detail = "The forest contains Exchange organization '$existingOrganization'. The requested organization is '$OrganizationName'."
     Add-OperationResult -Results $diagnostics -Target 'OrganizationName' -Source 'ExchangeSetup' -Action 'Prepare' -Status 'Failed' -Detail $detail
     return Write-PhaseEnvelope -PhaseName 'prepare' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
   }
@@ -1459,7 +1461,7 @@ function Invoke-PreparePhase {
   }
 
   $adArguments = @('/PrepareAD', $licenseFlag)
-  if (-not $directory.Organization) {
+  if (-not $existingOrganization) {
     $adArguments += "/OrganizationName:`"$OrganizationName`""
   }
   $adStep = Invoke-SetupExeStep -Session $session -SetupExe $ExchangeMediaPath -Arguments $adArguments -StepName '/PrepareAD' -Diagnostics $diagnostics

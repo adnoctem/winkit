@@ -225,11 +225,15 @@ Describe 'Exchange setup profiles' {
     ) {
       $script:existingOrg = $existing
       Mock Invoke-Command -RemoveParameterType Session {
-        @{
+        # Reproduce the remoting round trip when a new forest returns no name.
+        $directory = [pscustomobject]@{
           Controller   = 'dc.winkit.test'
           Domains      = @('root.test', 'winkit.test')
-          Organization = $script:existingOrg
+          Organization = if ($script:existingOrg) { $script:existingOrg }
         }
+
+        $xml = [Management.Automation.PSSerializer]::Serialize($directory)
+        [Management.Automation.PSSerializer]::Deserialize($xml)
       }
       $script:LocalPrepare = $true
 
