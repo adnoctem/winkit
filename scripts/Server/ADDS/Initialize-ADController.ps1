@@ -67,6 +67,11 @@
 .PARAMETER DomainNetbiosName
   NetBIOS name of the new domain, e.g. COMPANY.
 
+.PARAMETER FunctionalLevel
+  Use 2016 for both forest and domain when creating an Exchange lab on
+  Server 2025. Default leaves the choice to AD DS. Verify checks an explicit
+  selection. Existing functional levels are never changed.
+
 .PARAMETER SafeModeAdministratorPassword
   DSRM password as a SecureString. Validated against AD password complexity
   requirements client-side in the Validate phase; a weak password fails fast
@@ -136,6 +141,11 @@ param (
   [Parameter(Mandatory = $true)]
   [securestring]$SafeModeAdministratorPassword,
 
+  [Parameter()]
+  [ValidateSet('Default', '2016')]
+  [string]
+  $FunctionalLevel = 'Default',
+
   [Parameter(Mandatory = $false)]
   [ValidateSet('Validate', 'Promote', 'Verify')]
   [string]$Phase,
@@ -158,6 +168,23 @@ Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+function Get-ForestInstallationParameter {
+  $settings = @{
+    DomainName                    = $DomainName
+    DomainNetbiosName             = $DomainNetbiosName
+    InstallDns                    = $true
+    SafeModeAdministratorPassword = $SafeModeAdministratorPassword
+    NoRebootOnCompletion          = $true
+  }
+
+  if ($FunctionalLevel -eq '2016') {
+    $settings.ForestMode = 'WinThreshold'
+    $settings.DomainMode = 'WinThreshold'
+  }
+
+  return $settings
+}
 
 function Write-PhaseEnvelope {
   <#
@@ -546,13 +573,17 @@ function Invoke-ValidatePhase {
   }
 
   $precheckScript = {
-    param($domainName, $netbiosName, $dsrmSecret)
+    param(
+      [hashtable]
+      $settings
+    )
+
     $ConfirmPreference = 'None'
     Import-Module ADDSDeployment -ErrorAction Stop
     $output = @()
     $precheckErrors = @()
     try {
-      $output = @(Test-ADDSForestInstallation -DomainName $domainName -DomainNetbiosName $netbiosName -InstallDns:$true -SafeModeAdministratorPassword $dsrmSecret -NoRebootOnCompletion:$true -ErrorVariable precheckErrors -ErrorAction Continue)
+      $output = @(Test-ADDSForestInstallation @settings -ErrorVariable precheckErrors -ErrorAction Continue)
     }
     catch {
       $precheckErrors = @($precheckErrors) + $_.Exception.Message
@@ -564,7 +595,7 @@ function Invoke-ValidatePhase {
   }
 
   try {
-    $precheck = Invoke-Command -Session $session -ScriptBlock $precheckScript -ArgumentList $DomainName, $DomainNetbiosName, $SafeModeAdministratorPassword -ErrorAction Stop
+    $precheck = Invoke-Command -Session $session -ScriptBlock $precheckScript -ArgumentList (Get-ForestInstallationParameter) -ErrorAction Stop
   }
   catch {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
@@ -660,18 +691,22 @@ function Invoke-PromotePhase {
   }
 
   $promoteScript = {
-    param($domainName, $netbiosName, $dsrmSecret)
+    param(
+      [hashtable]
+      $settings
+    )
+
     $ConfirmPreference = 'None'
     $ErrorActionPreference = 'Stop'
     Import-Module ADDSDeployment -ErrorAction Stop
-    Install-ADDSForest -DomainName $domainName -DomainNetbiosName $netbiosName -ForestMode Default -DomainMode Default -InstallDns:$true -SafeModeAdministratorPassword $dsrmSecret -NoRebootOnCompletion:$true -Confirm:$false -Force
+    Install-ADDSForest @settings -Confirm:$false -Force
   }
 
   # Run promotion as a job so the orchestrator can render live progress; the
   # job also survives long stretches without remote output.
   $promoteJob = $null
   try {
-    $promoteJob = Invoke-Command -Session $session -ScriptBlock $promoteScript -ArgumentList $DomainName, $DomainNetbiosName, $SafeModeAdministratorPassword -AsJob -ErrorAction Stop
+    $promoteJob = Invoke-Command -Session $session -ScriptBlock $promoteScript -ArgumentList (Get-ForestInstallationParameter) -AsJob -ErrorAction Stop
   }
   catch {
     $message = Get-RedactedError $_
@@ -989,20 +1024,33 @@ function Invoke-VerifyPhase {
   # has initialized, and Get-ADDomain on localhost confirms the directory is
   # serving. WinRM answering alone is not sufficient.
   $readinessScript = {
+    param(
+      [string]
+      $requestedLevel
+    )
+
+    $forestMode = $null
+    $domainMode = $null
     $sysvol = Test-Path -LiteralPath '\\localhost\SYSVOL'
     $netlogon = Test-Path -LiteralPath '\\localhost\NETLOGON'
     $adOk = $false
     try {
-      $null = Get-ADDomain -Server localhost -ErrorAction Stop
+      $domain = Get-ADDomain -Server localhost -ErrorAction Stop
+      if ($requestedLevel -eq '2016') {
+        $domainMode = [int]$domain.DomainMode
+        $forestMode = [int](Get-ADForest -Server localhost -ErrorAction Stop).ForestMode
+      }
       $adOk = $true
     }
     catch {
       $adOk = $false
     }
     [pscustomobject]@{
-      Sysvol   = $sysvol
-      Netlogon = $netlogon
-      AD       = $adOk
+      Sysvol     = $sysvol
+      Netlogon   = $netlogon
+      AD         = $adOk
+      DomainMode = $domainMode
+      ForestMode = $forestMode
     }
   }
 
@@ -1013,7 +1061,7 @@ function Invoke-VerifyPhase {
   while (-not $ready -and ((Get-Date) -lt $deadline)) {
     $attempts++
     try {
-      $check = Invoke-Command -Session $verifySession -ScriptBlock $readinessScript -ErrorAction Stop
+      $check = Invoke-Command -Session $verifySession -ScriptBlock $readinessScript -ArgumentList $FunctionalLevel -ErrorAction Stop
       $ready = ($check.Sysvol -and $check.Netlogon -and $check.AD)
     }
     catch {
@@ -1035,6 +1083,17 @@ function Invoke-VerifyPhase {
 
   if (-not $ready) {
     return Write-PhaseEnvelope -PhaseName 'verify' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "AD was not ready after $attempts attempts ($readyAfterSeconds seconds). Check NTDS/Netlogon/DNS service state on the target."
+  }
+
+  if ($FunctionalLevel -eq '2016') {
+    $levelMatches = $check.ForestMode -eq 7 -and $check.DomainMode -eq 7
+    $detail = "Expected 2016 (7). Forest mode $($check.ForestMode), domain mode $($check.DomainMode)."
+    $status = if ($levelMatches) { 'Completed' } else { 'Failed' }
+    Add-OperationResult -Results $diagnostics -Target $Server -Source 'AD' -Action 'FunctionalLevel' -Status $status -Detail $detail
+    if (-not $levelMatches) {
+      return Write-PhaseEnvelope -PhaseName 'verify' -Success $false -StartedAt $startedAt `
+        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
+    }
   }
 
   # Windows Server 2025 DC firewall-profile mitigation (see .LINK): applied
@@ -1076,7 +1135,7 @@ else {
 
 $domainCredential = New-Object System.Management.Automation.PSCredential("$DomainNetbiosName\Administrator", $Credential.Password)
 
-Write-Log -Message "Target: $Server | Domain: $DomainName | NetBIOS: $DomainNetbiosName | Phases: $($phasesToRun -join ', ')" -Color Cyan
+Write-Log -Message "Target: $Server | Domain: $DomainName | NetBIOS: $DomainNetbiosName | Functional level: $FunctionalLevel | Phases: $($phasesToRun -join ', ')" -Color Cyan
 
 $overallSuccess = $true
 

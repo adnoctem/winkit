@@ -38,10 +38,28 @@ Describe 'DC reboot over WinRM' {
     $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
     foreach ($definition in $ast.EndBlock.Statements) {
       if ($definition -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $definition.Name -in 'Invoke-RebootTarget', 'Write-PhaseEnvelope', 'Get-RedactedError') {
+        $definition.Name -in 'Get-ForestInstallationParameter', 'Invoke-RebootTarget', 'Write-PhaseEnvelope', 'Get-RedactedError') {
         Set-Item -Path ("Function:" + $definition.Name) -Value $definition.Body.GetScriptBlock()
       }
     }
+  }
+
+  It 'uses identical forest and domain levels only when explicitly selected' {
+    $script:SafeModeAdministratorPassword = [securestring]::new()
+    $DomainName = 'lab.example.com'
+    $script:DomainNetbiosName = 'LAB'
+    $script:FunctionalLevel = 'Default'
+    $settings = Get-ForestInstallationParameter
+    $settings.ContainsKey('ForestMode') | Should -BeFalse
+    $settings.ContainsKey('DomainMode') | Should -BeFalse
+
+    $script:FunctionalLevel = '2016'
+    $settings = Get-ForestInstallationParameter
+    $settings.ForestMode | Should -Be 'WinThreshold'
+    $settings.DomainMode | Should -Be 'WinThreshold'
+    $settings.DomainName | Should -Be $DomainName
+    $settings.SafeModeAdministratorPassword | Should -BeOfType ([securestring])
+    $settings.NoRebootOnCompletion | Should -BeTrue
   }
 
   It 'requests the restart with the original administrator and waits for a new boot using the domain administrator' {

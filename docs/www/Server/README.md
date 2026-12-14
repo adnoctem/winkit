@@ -28,6 +28,22 @@ The AD read scripts need the ActiveDirectory PowerShell module and connectivity 
 account must be able to read the selected objects. Store exports, maps, and reports **outside the managed winkit directory** in a folder
 whose access is restricted to the administrators who handle the account data.
 
+## Create a new forest for Exchange
+
+For a standalone server with a static address and WinRM configured, supply its local administrator credential and a separate directory
+recovery password. To create a Windows Server 2016 forest and domain on Server 2025, run all three phases with `-FunctionalLevel 2016`.
+
+```powershell
+$localAdmin = Get-Credential
+$dsrm = Read-Host 'Directory Services Restore Mode password' -AsSecureString
+.\scripts\Server\ADDS\Initialize-ADController.ps1 -Server '192.0.2.10' -Credential $localAdmin `
+  -DomainName 'corp.example.com' -DomainNetbiosName 'CORP' -SafeModeAdministratorPassword $dsrm -FunctionalLevel 2016
+```
+
+Repeat the selection when resuming individual phases. Verify checks both levels. Omitting the option uses the AD DS defaults. This script
+leaves existing levels unchanged.
+[Microsoft lists the functional levels for new forests](https://learn.microsoft.com/en-us/powershell/module/addsdeployment/install-addsforest).
+
 ## Prepare Active Directory for Exchange
 
 Sign in to the preparation computer with a domain account that has the required Exchange preparation rights. Use an elevated console in the
