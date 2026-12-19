@@ -79,11 +79,19 @@
   With -Phase Install -Mode Full -ExchangeVersion SE-CU1, install prerequisites
   remotely and stop before Setup. Restart if requested before local installation.
 
+.PARAMETER ExtendServiceTimeout
+  With -PrerequisitesOnly, temporarily raise the Mailbox server's system-wide
+  ServicesPipeTimeout to 60000 ms if absent or lower. Restart when requested.
+  Local Install restores the previous setting after the Setup attempt. Restart
+  once Setup exits to apply the restored setting.
+
 .PARAMETER LocalInstall
   Run only the SE CU1 Mailbox setup on the member server after staging
   prerequisites and completing Prepare. Use an elevated domain sign-in
   with Exchange installation rights and explicitly select -ExchangeVersion SE-CU1.
   Accepts the Exchange license with diagnostic data sharing off.
+  Local SE CU1 Prepare and Install hold the operator's Windows profile open
+  during each Setup invocation, including unattended launches.
 
 .PARAMETER PreparationConfigurationName
   Existing WinRM endpoint on the target configured to run with the directory
@@ -111,8 +119,8 @@
   Select 2019-CU14 (the default) or SE-CU1. Stage the matching CU media on the target.
   Both profiles support the Windows Server 2012 R2 and 2016 forest functional levels.
   Validation stops if the member server's forest level is unsupported or cannot be read.
-  SE-CU1 uses the x64 Visual C++ v14 runtime. Mailbox Setup installs its Windows
-  components and requires IIS URL Rewrite. UCMA is specific to the older CU14 profile.
+  SE-CU1 uses the x64 Visual C++ v14 runtime. Mailbox staging installs the
+  Windows components and IIS URL Rewrite before Setup. UCMA is specific to CU14.
   For a licensed SE installation, use a CU1-or-later SE product key.
 
 .PARAMETER Phase
@@ -183,7 +191,7 @@
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'PreparationConfigurationName', Justification = 'Consumed by the Prepare phase.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OutputPath', Justification = 'Consumed by Write-PhaseEnvelope.')]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'OperationTimeoutMinutes', Justification = 'Consumed by New-TargetSession.')]
-[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'SetupTimeoutMinutes', Justification = 'Consumed by Invoke-SetupExeStep.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'SetupTimeoutMinutes', Justification = 'Consumed by Invoke-ExchangeSetupJob.')]
 
 [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Remote')]
 param (
@@ -206,6 +214,10 @@ param (
   [Parameter(ParameterSetName = 'Remote')]
   [switch]
   $PrerequisitesOnly,
+
+  [Parameter(ParameterSetName = 'Remote')]
+  [switch]
+  $ExtendServiceTimeout,
 
   [Parameter(ParameterSetName = 'Remote')]
   [ValidateNotNullOrEmpty()]
@@ -301,7 +313,7 @@ function Get-ExchangePrerequisiteProfile {
       'RPC-over-HTTP-proxy',
       'RSAT-Clustering',
       'RSAT-Clustering-CmdInterface',
-      'RSAT-Clustering-Management',
+      'RSAT-Clustering-Mgmt',
       'RSAT-Clustering-PowerShell',
       'WAS-Process-Model',
       'Web-Asp-Net45',
@@ -343,8 +355,49 @@ function Get-ExchangePrerequisiteProfile {
   }
   if ($Mode -eq 'Full') {
     $profileData.PrepareFeatures = @('RSAT-ADDS')
-    # IIS must exist for the URL Rewrite MSI. Setup selects the remaining Mailbox components.
-    $profileData.WindowsFeatures = @('RSAT-ADDS', 'Web-Server')
+    # Install the Mailbox components before Setup checks for pending restarts.
+    # Keep /InstallWindowsComponents as a fallback for media-specific requirements.
+    $profileData.WindowsFeatures = @(
+      'NET-Framework-45-Core'
+      'NET-Framework-45-ASPNET'
+      'NET-WCF-HTTP-Activation45'
+      'NET-WCF-Pipe-Activation45'
+      'NET-WCF-TCP-Activation45'
+      'NET-WCF-TCP-PortSharing45'
+      'RPC-over-HTTP-Proxy'
+      'RSAT-ADDS'
+      'RSAT-Clustering'
+      'RSAT-Clustering-CmdInterface'
+      'RSAT-Clustering-PowerShell'
+      'Server-Media-Foundation'
+      'WAS-Process-Model'
+      'Web-Asp-Net45'
+      'Web-Basic-Auth'
+      'Web-Client-Auth'
+      'Web-Digest-Auth'
+      'Web-Dir-Browsing'
+      'Web-Dyn-Compression'
+      'Web-Http-Errors'
+      'Web-Http-Logging'
+      'Web-Http-Redirect'
+      'Web-Http-Tracing'
+      'Web-ISAPI-Ext'
+      'Web-ISAPI-Filter'
+      'Web-Metabase'
+      'Web-Mgmt-Service'
+      'Web-Net-Ext45'
+      'Web-Request-Monitor'
+      'Web-Server'
+      'Web-Stat-Compression'
+      'Web-Static-Content'
+      'Web-Windows-Auth'
+      'Web-WMI'
+    )
+    $profileData.DesktopFeatures = @(
+      'RSAT-Clustering-Mgmt'
+      'Web-Mgmt-Console'
+      'Windows-Identity-Foundation'
+    )
     $profileData.PrereqInstallers.UrlRewrite = $urlRewrite
     $profileData.SetupWindowsComponents = $true
   }
@@ -634,6 +687,89 @@ function Test-MediaReachable {
   $exists
 }
 
+function Open-ExchangeSetupProfile {
+  # Hold our own reference even when WinRM has already loaded this user's hive.
+  # Setup can restart WinRM while native components are still using HKCU.
+  if (-not ('Winkit.Exchange.SetupProfile' -as [type])) {
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+namespace Winkit.Exchange
+{
+    public sealed class SetupProfile : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct ProfileInfo
+        {
+            public int Size;
+            public int Flags;
+            public string UserName;
+            public string ProfilePath;
+            public string DefaultPath;
+            public string ServerName;
+            public string PolicyPath;
+            public IntPtr Handle;
+        }
+
+        [DllImport("userenv.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool LoadUserProfile(IntPtr token, ref ProfileInfo profile);
+
+        [DllImport("userenv.dll", SetLastError = true)]
+        private static extern bool UnloadUserProfile(IntPtr token, IntPtr profile);
+
+        private readonly WindowsIdentity identity;
+        private IntPtr handle;
+
+        public SetupProfile()
+        {
+            identity = WindowsIdentity.GetCurrent();
+            try
+            {
+                var info = new ProfileInfo
+                {
+                    Size = Marshal.SizeOf(typeof(ProfileInfo)),
+                    Flags = 1, // PI_NOUI
+                    UserName = Environment.UserName
+                };
+                if (!LoadUserProfile(identity.Token, ref info))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                handle = info.Handle;
+            }
+            catch
+            {
+                identity.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (handle == IntPtr.Zero)
+                return;
+
+            try
+            {
+                if (!UnloadUserProfile(identity.Token, handle))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            finally
+            {
+                handle = IntPtr.Zero;
+                identity.Dispose();
+            }
+        }
+    }
+}
+'@
+  }
+
+  [Winkit.Exchange.SetupProfile]::new()
+}
+
 function Invoke-SetupExeStep {
   <#
     Runs one Setup.exe invocation with a polling deadline and synthesizes
@@ -666,6 +802,66 @@ function Invoke-SetupExeStep {
     Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'ExchangeSetup' -Action 'Invoke' -Status 'Skipped' -Detail 'WhatIf - Setup.exe invocation skipped.'
     return [pscustomobject]@{ Success = $true; ExitCode = $null; LogExcerpt = '' }
   }
+
+  $profileScope = $null
+  try {
+    if ($ExchangeVersion -eq 'SE-CU1' -and ($LocalPrepare -or $LocalInstall)) {
+      $profileScope = Open-ExchangeSetupProfile
+      Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'SetupProfile' -Action 'Load' -Status 'Completed' -Detail 'Holding the current Windows profile during Setup.'
+    }
+
+    $job = @{
+      Session     = $Session
+      SetupExe    = $SetupExe
+      Arguments   = $Arguments
+      StepName    = $StepName
+      RunLocally  = $RunLocally
+      Diagnostics = $Diagnostics
+    }
+    Invoke-ExchangeSetupJob @job
+  }
+  catch {
+    $detail = Get-RedactedError $_
+    Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'ExchangeSetup' -Action 'Invoke' -Status 'Failed' -Detail $detail
+    [pscustomobject]@{
+      Success    = $false
+      ExitCode   = $null
+      LogExcerpt = ''
+    }
+  }
+  finally {
+    if ($profileScope) {
+      try {
+        $profileScope.Dispose()
+      }
+      catch {
+        $detail = "Could not release the operator profile. $(Get-RedactedError $_)"
+        Add-OperationResult -Results $Diagnostics -Target $StepName -Source 'SetupProfile' -Action 'Unload' -Status 'Failed' -Detail $detail
+        Write-Log -Message $detail -Color Yellow
+      }
+    }
+  }
+}
+
+function Invoke-ExchangeSetupJob {
+  param(
+    $Session,
+
+    [string]
+    $SetupExe,
+
+    [string[]]
+    $Arguments,
+
+    [string]
+    $StepName,
+
+    [switch]
+    $RunLocally,
+
+    [System.Collections.ArrayList]
+    $Diagnostics
+  )
 
   # Keep the job and all its probes in the same session. Local Mailbox Setup
   # inherits the domain sign-in and can authenticate directly to AD.
@@ -809,6 +1005,30 @@ function Invoke-SetupExeStep {
   [pscustomobject]@{ Success = $success; ExitCode = $result.ExitCode; LogExcerpt = $excerpt }
 }
 
+function Get-TargetExchangeFeature {
+  param(
+    [Parameter(Mandatory = $true)]
+    $Session,
+
+    [Parameter(Mandatory = $true)]
+    $Profile
+  )
+
+  if ($Profile.DesktopFeatures) {
+    $readType = {
+      Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name InstallationType -ErrorAction Stop
+    }
+    $type = Invoke-Command -Session $Session -ScriptBlock $readType -ErrorAction Stop
+    if ($type -notin 'Server', 'Server Core') {
+      throw "Cannot select Exchange Mailbox prerequisites for installation type '$type'."
+    }
+    if ($type -eq 'Server') {
+      return $Profile.WindowsFeatures + $Profile.DesktopFeatures
+    }
+  }
+  $Profile.WindowsFeatures
+}
+
 function Install-ExchangeFeature {
   <#
     Installs the Windows features declared for the selected Exchange CU,
@@ -827,17 +1047,32 @@ function Install-ExchangeFeature {
   )
 
   $featureJobScript = {
-    param($featureNames)
+    param(
+      [string[]]
+      $featureNames
+    )
+
     $inner = {
-      param($names)
+      param(
+        [string[]]
+        $names
+      )
+
       $ConfirmPreference = 'None'
-      $missing = @(Get-WindowsFeature -Name $names | Where-Object { -not $_.Installed })
+      $missing = @(Get-WindowsFeature -Name $names -ErrorAction Stop | Where-Object { -not $_.Installed })
       $rebootRequired = $false
       if ($missing.Count -gt 0) {
-        $installResult = Install-WindowsFeature -Name ($missing | ForEach-Object { $_.Name }) -Confirm:$false -ErrorAction Stop
-        $rebootRequired = ($installResult.RestartNeeded -eq 'Yes')
+        $installResult = Install-WindowsFeature -Name $missing.Name -Confirm:$false -ErrorAction Stop
+        if (-not $installResult.Success) {
+          throw "Windows feature installation failed with $($installResult.ExitCode)."
+        }
+
+        # Servicing can request a restart even when Server Manager reports No.
+        $pending = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+        $rebootRequired = $installResult.RestartNeeded -eq 'Yes' -or (Test-Path -LiteralPath $pending -ErrorAction Stop)
       }
-      $stillMissing = @(Get-WindowsFeature -Name $names | Where-Object { -not $_.Installed } | ForEach-Object { $_.Name })
+      $installed = @(Get-WindowsFeature -Name $names -ErrorAction Stop | Where-Object Installed | ForEach-Object Name)
+      $stillMissing = @($names | Where-Object { $_ -notin $installed })
       [pscustomobject]@{
         RebootRequired = $rebootRequired
         StillMissing   = $stillMissing
@@ -1105,6 +1340,14 @@ function Invoke-RebootTarget {
 
   try {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Reboot' -Status 'Completed' -Detail 'Restarting target and waiting for WinRM (up to 15 minutes).'
+    # WinRM can still answer on the old boot immediately after a restart request.
+    $readBoot = {
+      (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks
+    }
+    $before = Invoke-Command -ComputerName $Server -Credential $RebootCredential -ScriptBlock $readBoot -ErrorAction Stop
+    if (-not $before) {
+      throw 'Could not read the target boot time before restart.'
+    }
     Restart-Computer -ComputerName $Server -Credential $RebootCredential -Force -ErrorAction Stop
 
     $rebootStartedAt = Get-Date
@@ -1112,8 +1355,8 @@ function Invoke-RebootTarget {
     $winrmBack = $false
     while (-not $winrmBack -and (Get-Date) -lt $rebootDeadline) {
       try {
-        $null = Invoke-Command -ComputerName $Server -Credential $RebootCredential -ScriptBlock { $true } -ErrorAction Stop
-        $winrmBack = $true
+        $after = Invoke-Command -ComputerName $Server -Credential $RebootCredential -ScriptBlock $readBoot -ErrorAction Stop
+        $winrmBack = $after -and $after -ne $before
       }
       catch {
         $winrmBack = $false
@@ -1331,7 +1574,14 @@ function Invoke-ValidatePhase {
       Missing = $missing
     }
   }
-  $featureState = Invoke-Command -Session $session -ArgumentList (, $exchangeProfile.WindowsFeatures) -ScriptBlock $featureInventoryScript -ErrorAction SilentlyContinue
+  $featureState = $null
+  try {
+    $features = @(Get-TargetExchangeFeature -Session $session -Profile $exchangeProfile)
+    $featureState = Invoke-Command -Session $session -ArgumentList (, $features) -ScriptBlock $featureInventoryScript -ErrorAction Stop
+  }
+  catch {
+    Write-Verbose (Get-RedactedError $_)
+  }
   if (-not $featureState) {
     Add-OperationResult -Results $diagnostics -Target 'WindowsFeatures' -Source 'ExchangePrereq' -Action 'Validate' -Status 'Warn' -Detail 'Could not inventory Windows features on the target.'
   }
@@ -1554,6 +1804,115 @@ function Assert-LocalMailboxTarget {
   }
 }
 
+function Get-ExchangeServiceTimeoutScript {
+  # The same code runs remotely during staging and locally around Mailbox Setup.
+  # Keep the original value and the boot that staged it in one protected value.
+  {
+    param(
+      [Parameter(Mandatory = $true)]
+      [ValidateSet('Stage', 'Check', 'Restore')]
+      [string]
+      $Action,
+
+      [string]
+      $ExpectedState,
+
+      [string]
+      $Path = 'HKLM:\SYSTEM\CurrentControlSet\Control'
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $name = 'ServicesPipeTimeout'
+    $marker = 'WinkitExchangeServiceTimeout'
+    $minimum = 60000
+    $key = Get-Item -LiteralPath $path
+    $state = $key.GetValue($marker)
+    if ($null -eq $state -and $Action -eq 'Check') {
+      return
+    }
+
+    $current = $key.GetValue($name)
+    if ($null -ne $current -and $key.GetValueKind($name) -ne 'DWord') {
+      throw 'ServicesPipeTimeout is not a DWORD. Review the existing setting.'
+    }
+
+    # A DWORD with the high bit set is read as a negative Int32.
+    if ($null -eq $state -and $null -ne $current -and ($current -ge $minimum -or $current -lt 0) -and $Action -eq 'Stage') {
+      return
+    }
+
+    if ($Action -ne 'Restore') {
+      # A clock correction during domain join must not count as a reboot.
+      $filter = @{
+        LogName      = 'System'
+        ProviderName = 'Microsoft-Windows-Kernel-General'
+        Id           = 12
+      }
+      $boot = (Get-WinEvent -FilterHashtable $filter -MaxEvents 1).RecordId
+      if (-not $boot) {
+        throw 'Could not identify the last Windows startup event.'
+      }
+    }
+
+    if ($null -eq $state -and $Action -eq 'Stage') {
+      $original = 'absent'
+      if ($null -ne $current) {
+        $original = [string]$current
+      }
+
+      $state = "$original|$boot"
+      $null = New-ItemProperty -LiteralPath $path -Name $marker -PropertyType String -Value $state
+      try {
+        $null = New-ItemProperty -LiteralPath $path -Name $name -PropertyType DWord -Value $minimum -Force
+      }
+      catch {
+        if ($key.GetValue($name) -eq $current) {
+          Remove-ItemProperty -LiteralPath $path -Name $marker
+        }
+        throw
+      }
+    }
+
+    if ($state -isnot [string] -or $state -cnotmatch '^(absent|[0-9]{1,5})\|([1-9][0-9]{0,17})$') {
+      throw 'Invalid WinkitExchangeServiceTimeout backup. Check the original service timeout before continuing.'
+    }
+
+    $original = $Matches[1]
+    $stagedBoot = [long]$Matches[2]
+    if ($original -ne 'absent' -and [int]$original -ge $minimum) {
+      throw 'Unexpected original service timeout in the backup.'
+    }
+    if ($key.GetValue($name) -ne $minimum -or $key.GetValue($marker) -ne $state) {
+      throw 'The staged service timeout or backup changed. Review both values before continuing.'
+    }
+
+    if ($Action -eq 'Restore') {
+      if ($ExpectedState -cne $state) {
+        throw 'The service timeout backup changed during Setup. Review it before restoring.'
+      }
+
+      if ($original -eq 'absent') {
+        Remove-ItemProperty -LiteralPath $path -Name $name
+      }
+      else {
+        $null = New-ItemProperty -LiteralPath $path -Name $name -PropertyType DWord -Value ([int]$original) -Force
+      }
+      $restored = $key.GetValue($name)
+      if (($original -eq 'absent' -and $null -ne $restored) -or
+        ($original -ne 'absent' -and $restored -ne [int]$original)) {
+        throw 'Could not verify the restored ServicesPipeTimeout. The backup has been retained.'
+      }
+      Remove-ItemProperty -LiteralPath $path -Name $marker
+      return
+    }
+
+    [pscustomobject]@{
+      State          = $state
+      RebootRequired = $boot -le $stagedBoot
+    }
+  }
+}
+
 function Invoke-InstallPhase {
   [CmdletBinding(SupportsShouldProcess = $true)]
   param()
@@ -1566,6 +1925,9 @@ function Invoke-InstallPhase {
   $action = "Install Exchange $ExchangeVersion ($Mode) prerequisites and role"
   if ($PrerequisitesOnly) {
     $action = "Stage Exchange $ExchangeVersion prerequisites only"
+    if ($ExtendServiceTimeout) {
+      $action += ' and temporarily raise the system-wide service timeout to at least 60 seconds'
+    }
   }
   elseif ($LocalInstall) {
     $action = "Run local Exchange $ExchangeVersion Mailbox Setup"
@@ -1608,25 +1970,50 @@ function Invoke-InstallPhase {
         StepName    = '/Mode:Install /Roles:Mailbox'
         Diagnostics = $diagnostics
       }
-      $step = Invoke-SetupExeStep @launch
+      $timeoutScript = Get-ExchangeServiceTimeoutScript
+      $timeout = & $timeoutScript -Action Check
+      if ($timeout -and $timeout.RebootRequired) {
+        $rebootRequired = $true
+        throw 'Restart the Mailbox server to activate the staged service timeout before running -LocalInstall.'
+      }
+
+      try {
+        $step = Invoke-SetupExeStep @launch
+      }
+      finally {
+        if ($timeout) {
+          $rebootRequired = $true
+          & $timeoutScript -Action Restore -ExpectedState $timeout.State
+          $detail = 'Restored the original service timeout. Restart the server after Setup exits to apply it.'
+          Add-OperationResult -Results $diagnostics -Target 'ServicesPipeTimeout' -Source 'ExchangeSetup' -Action 'Restore' -Status 'Completed' -Detail $detail
+        }
+      }
       if (-not $step.Success) {
         throw 'Local Mailbox Setup did not confirm success. Review ExchangeSetup.log and the job status before retrying.'
       }
       return Write-PhaseEnvelope -PhaseName 'install' -Success $true -StartedAt $startedAt `
-        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
+        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $rebootRequired
     }
     catch {
       $detail = Get-RedactedError $_
       Add-OperationResult -Results $diagnostics -Target $Server -Source 'ExchangeSetup' -Action 'Install' -Status 'Failed' -Detail $detail
       return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt `
-        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $detail
+        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $rebootRequired -ErrorText $detail
     }
     finally {
       Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     }
   }
 
-  $featureResult = Install-ExchangeFeature -Session $session -Features $exchangeProfile.WindowsFeatures -Diagnostics $diagnostics
+  try {
+    $features = @(Get-TargetExchangeFeature -Session $session -Profile $exchangeProfile)
+  }
+  catch {
+    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt `
+      -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
+  }
+  $featureResult = Install-ExchangeFeature -Session $session -Features $features -Diagnostics $diagnostics
   if (-not $featureResult.Success) {
     Remove-PSSession -Session $session -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Windows feature install failed.'
@@ -1652,7 +2039,7 @@ function Invoke-InstallPhase {
       $missing = @(Get-WindowsFeature -Name $featureNames | Where-Object { -not $_.Installed } | ForEach-Object { $_.Name })
       [pscustomobject]@{ Missing = $missing }
     }
-    $featureCheck = Invoke-Command -Session $session -ArgumentList (, $exchangeProfile.WindowsFeatures) -ScriptBlock $featureInventoryScript -ErrorAction Stop
+    $featureCheck = Invoke-Command -Session $session -ArgumentList (, $features) -ScriptBlock $featureInventoryScript -ErrorAction Stop
     if ($featureCheck.Missing.Count -gt 0) {
       Remove-PSSession -Session $session -ErrorAction SilentlyContinue
       return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Features did not persist after reboot; still missing: $($featureCheck.Missing -join ', ')"
@@ -1667,11 +2054,32 @@ function Invoke-InstallPhase {
   }
 
   if ($PrerequisitesOnly) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    $rebootRequired = [bool]$prereqResult.RebootRequired
+    try {
+      if ($ExtendServiceTimeout) {
+        $timeout = Invoke-Command -Session $session -ScriptBlock (Get-ExchangeServiceTimeoutScript) -ArgumentList 'Stage' -ErrorAction Stop
+        $detail = 'The configured service timeout already allows at least 60 seconds. No change required.'
+        if ($timeout) {
+          $rebootRequired = $rebootRequired -or $timeout.RebootRequired
+          $detail = 'Staged a 60-second service timeout. Local Install will restore the previous setting.'
+        }
+        Add-OperationResult -Results $diagnostics -Target 'ServicesPipeTimeout' -Source 'ExchangePrereq' -Action 'Stage' -Status 'Completed' -Detail $detail
+      }
+    }
+    catch {
+      $detail = Get-RedactedError $_
+      Add-OperationResult -Results $diagnostics -Target 'ServicesPipeTimeout' -Source 'ExchangePrereq' -Action 'Stage' -Status 'Failed' -Detail $detail
+      return Write-PhaseEnvelope -PhaseName 'install' -Success $false -StartedAt $startedAt `
+        -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $rebootRequired -ErrorText $detail
+    }
+    finally {
+      Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    }
+
     $detail = 'Prerequisites staged. Run -LocalInstall on the Mailbox server after completing Prepare and any required restart.'
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ExchangePrereq' -Action 'Stage' -Status 'Completed' -Detail $detail
     return Write-PhaseEnvelope -PhaseName 'install' -Success $true -StartedAt $startedAt `
-      -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired ([bool]$prereqResult.RebootRequired)
+      -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $rebootRequired
   }
 
   if ($exchangeProfile.RequiresUcma) {
@@ -1832,6 +2240,10 @@ if ($LocalInstall) {
   $Server = $env:COMPUTERNAME
   $Mode = 'Full'
   $Phase = 'Install'
+}
+
+if ($ExtendServiceTimeout -and -not $PrerequisitesOnly) {
+  throw '-ExtendServiceTimeout requires -PrerequisitesOnly.'
 }
 
 if (($LocalInstall -or $PrerequisitesOnly) -and

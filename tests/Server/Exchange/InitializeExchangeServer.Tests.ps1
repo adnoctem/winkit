@@ -29,6 +29,7 @@ Describe 'Exchange setup profiles' {
     $script:LocalPrepare = $false
     $script:LocalInstall = $false
     $script:PrerequisitesOnly = $false
+    $script:ExtendServiceTimeout = $false
     Mock New-TargetSession {
       $null = $Diagnostics.Add('Connected to simulated server')
       return 'simulated session'
@@ -78,11 +79,239 @@ Describe 'Exchange setup profiles' {
     $result.LogExcerpt | Should -Match 'local-output'
   }
 
+  Context 'Local SE CU1 profile lifetime' {
+    BeforeEach {
+      $script:ExchangeVersion = 'SE-CU1'
+      $script:LocalInstall = $true
+      $script:profileStream = [IO.MemoryStream]::new()
+      Mock Open-ExchangeSetupProfile { $script:profileStream }
+      Mock Invoke-ExchangeSetupJob {
+        $script:profileStream.CanRead | Should -BeTrue
+        @{ Success = $true }
+      }
+      $script:launch = @{
+        Session     = 'simulated session'
+        SetupExe    = $ExchangeMediaPath
+        Arguments   = @('/Mode:Install')
+        StepName    = 'Mailbox'
+        Diagnostics = [System.Collections.ArrayList]@('Connected')
+      }
+    }
+
+    AfterEach {
+      $script:profileStream.Dispose()
+    }
+
+    It 'releases the profile after <phase>' -TestCases @(
+      @{ phase = 'Prepare' }
+      @{ phase = 'Install' }
+    ) {
+      param(
+        [string]
+        $phase
+      )
+
+      $script:LocalPrepare = $phase -eq 'Prepare'
+      $script:LocalInstall = $phase -eq 'Install'
+      $result = & $script:setupLauncher @launch -RunLocally:$script:LocalInstall
+
+      $result.Success | Should -BeTrue
+      $script:profileStream.CanRead | Should -BeFalse
+      Should -Invoke Open-ExchangeSetupProfile -Exactly -Times 1
+      Should -Invoke Invoke-ExchangeSetupJob -Exactly -Times 1
+    }
+
+    It 'releases the profile if the Setup job throws' {
+      Mock Invoke-ExchangeSetupJob { throw 'job failed' }
+      $result = & $script:setupLauncher @launch
+      $result.Success | Should -BeFalse
+      $script:profileStream.CanRead | Should -BeFalse
+      $launch.Diagnostics[-1].Detail | Should -Match 'job failed'
+    }
+
+    It 'stops before launching Setup on profile failure' {
+      Mock Open-ExchangeSetupProfile { throw 'profile unavailable' }
+      (& $script:setupLauncher @launch).Success | Should -BeFalse
+      $launch.Diagnostics[-1].Detail | Should -Match 'profile unavailable'
+      Should -Invoke Invoke-ExchangeSetupJob -Exactly -Times 0
+    }
+
+    It 'skips profile loading for WhatIf and remote work' {
+      $null = & $script:setupLauncher @launch -WhatIf
+      $script:LocalInstall = $false
+      $null = & $script:setupLauncher @launch
+      Should -Invoke Open-ExchangeSetupProfile -Exactly -Times 0
+      Should -Invoke Invoke-ExchangeSetupJob -Exactly -Times 1
+    }
+  }
+
+  Context 'Temporary service timeout on the Mailbox server' {
+    BeforeEach {
+      $script:timeoutScript = Get-ExchangeServiceTimeoutScript
+      $keyPath = Join-Path 'TestRegistry:\' ([guid]::NewGuid().ToString())
+      $null = New-Item -Path $keyPath
+      $script:bootId = 123
+      Mock Get-WinEvent {
+        [pscustomobject]@{ RecordId = $script:bootId }
+      }
+    }
+
+    It 'keeps the first backup and restores <original> after restart' -TestCases @(
+      @{ original = $null }
+      @{ original = 30000 }
+      @{ original = 0 }
+    ) {
+      param(
+        $original
+      )
+
+      if ($null -ne $original) {
+        $null = New-ItemProperty -LiteralPath $keyPath -Name ServicesPipeTimeout -Value $original -PropertyType DWord
+      }
+
+      $first = & $timeoutScript -Path $keyPath -Action Stage
+      $first.RebootRequired | Should -BeTrue
+      (Get-ItemProperty $keyPath).ServicesPipeTimeout | Should -Be 60000
+      (& $timeoutScript -Path $keyPath -Action Stage).State | Should -Be $first.State
+      (& $timeoutScript -Path $keyPath -Action Check).RebootRequired | Should -BeTrue
+
+      $script:bootId++
+      (& $timeoutScript -Path $keyPath -Action Check).RebootRequired | Should -BeFalse
+      & $timeoutScript -Path $keyPath -Action Restore -ExpectedState $first.State
+      (Get-ItemProperty $keyPath).ServicesPipeTimeout | Should -Be $original
+      (Get-ItemProperty $keyPath).WinkitExchangeServiceTimeout | Should -BeNullOrEmpty
+    }
+
+    It 'leaves a longer timeout alone' {
+      $null = New-ItemProperty -LiteralPath $keyPath -Name ServicesPipeTimeout -Value 90000 -PropertyType DWord
+      & $timeoutScript -Path $keyPath -Action Stage | Should -BeNullOrEmpty
+      & $timeoutScript -Path $keyPath -Action Check | Should -BeNullOrEmpty
+      (Get-ItemProperty $keyPath).ServicesPipeTimeout | Should -Be 90000
+      Should -Invoke Get-WinEvent -Exactly -Times 0
+    }
+
+    It 'preserves a concurrent administrator change and the backup' {
+      $first = & $timeoutScript -Path $keyPath -Action Stage
+      Set-ItemProperty -LiteralPath $keyPath -Name ServicesPipeTimeout -Value 85000
+      { & $timeoutScript -Path $keyPath -Action Restore -ExpectedState $first.State } | Should -Throw '*changed*'
+      (Get-ItemProperty $keyPath).ServicesPipeTimeout | Should -Be 85000
+      (Get-ItemProperty $keyPath).WinkitExchangeServiceTimeout | Should -Be $first.State
+    }
+
+    It 'refuses a malformed backup before any writes' {
+      $null = New-ItemProperty -LiteralPath $keyPath -Name WinkitExchangeServiceTimeout -Value 'bad' -PropertyType String
+      { & $timeoutScript -Path $keyPath -Action Stage } | Should -Throw '*Invalid*backup*'
+      (Get-ItemProperty $keyPath).ServicesPipeTimeout | Should -BeNullOrEmpty
+    }
+  }
+
+  Context 'Windows component servicing' {
+    BeforeAll {
+      # Exercise the actual feature job without making any changes to the host.
+      $feature = (Get-Command Install-ExchangeFeature).ScriptBlock.Ast
+      $assignment = $feature.Find({
+          param($node)
+          $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$inner'
+        }, $true)
+      $script:featureWorker = $assignment.Right.Expression.ScriptBlock.GetScriptBlock()
+
+      function Get-WindowsFeature {
+        [CmdletBinding()]
+        param(
+          [string[]]
+          $Name
+        )
+
+        [pscustomobject]@{
+          Name      = $Name[0]
+          Installed = $script:installed
+        }
+      }
+
+      function Install-WindowsFeature {
+        [CmdletBinding(SupportsShouldProcess = $true)]
+        param(
+          [string[]]
+          $Name
+        )
+
+        if ($PSCmdlet.ShouldProcess($Name[0], 'Simulate installation')) {
+          $script:installed = $true
+        }
+        [pscustomobject]@{
+          Success       = $true
+          RestartNeeded = 'No'
+        }
+      }
+    }
+
+    It 'honors CBS RebootPending despite a negative Server Manager result' {
+      $script:installed = $false
+      Mock Test-Path { $true } -ParameterFilter { $LiteralPath -like '*Component Based Servicing\RebootPending' }
+      $result = & $script:featureWorker @('Web-Server')
+      $script:installed | Should -BeTrue
+      $result.RebootRequired | Should -BeTrue
+      $result.StillMissing | Should -BeNullOrEmpty
+    }
+
+    It 'refuses to count omitted inventory entries as installed' {
+      $script:installed = $true
+      $result = & $script:featureWorker @('Web-Server', 'UnreportedFeature')
+      $result.StillMissing | Should -Contain 'UnreportedFeature'
+    }
+  }
+
   Context 'Split SE CU1 installation' {
     BeforeEach {
       $script:Mode = 'Full'
       $script:ExchangeVersion = 'SE-CU1'
       $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
+      Mock Invoke-Command -RemoveParameterType Session -ParameterFilter { $ScriptBlock -match 'InstallationType' } { 'Server' }
+    }
+
+    It 'stages the full Windows components before handing off to LocalInstall' {
+      $script:PrerequisitesOnly = $true
+      (Invoke-InstallPhase).success | Should -BeTrue
+      Should -Invoke Install-ExchangeFeature -Exactly -Times 1 -ParameterFilter {
+        $Features.Count -eq 37 -and $Features -contains 'RSAT-Clustering-Mgmt' -and
+        $Features -contains 'Windows-Identity-Foundation' -and $Features -contains 'Web-Mgmt-Console' -and
+        $Features -contains 'NET-WCF-Pipe-Activation45' -and $Features -contains 'RSAT-ADDS'
+      }
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+    }
+
+    It 'omits Desktop Experience components on Server Core' {
+      Mock Invoke-Command -RemoveParameterType Session { 'Server Core' } -ParameterFilter { $ScriptBlock -match 'InstallationType' }
+      $names = Get-TargetExchangeFeature -Session 'simulated session' -Profile $exchangeProfile
+      $names.Count | Should -Be 34
+      $names | Should -Contain 'Server-Media-Foundation'
+      $names | Should -Not -Contain 'Web-Mgmt-Console'
+      $names | Should -Not -Contain 'Windows-Identity-Foundation'
+      $names | Should -Not -Contain 'RSAT-Clustering-Mgmt'
+    }
+
+    It 'stops when the Mailbox installation type cannot be confirmed' {
+      Mock Invoke-Command -RemoveParameterType Session { 'Client' } -ParameterFilter { $ScriptBlock -match 'InstallationType' }
+      $result = Invoke-InstallPhase
+      $result.success | Should -BeFalse
+      $result.error | Should -Match 'installation type'
+      Should -Invoke Install-ExchangeFeature -Times 0
+      Should -Invoke Invoke-SetupExeStep -Times 0
+    }
+
+    It 'waits for a different boot even if WinRM never appears offline' {
+      $script:boots = [System.Collections.Queue]::new()
+      $script:boots.Enqueue(100)
+      $script:boots.Enqueue(100)
+      $script:boots.Enqueue(200)
+      Mock Invoke-Command { $script:boots.Dequeue() }
+      Mock Restart-Computer {}
+      Mock Start-Sleep {}
+
+      (Invoke-RebootTarget -RebootCredential $Credential -Confirm:$false).success | Should -BeTrue
+      Should -Invoke Restart-Computer -Times 1 -Exactly
+      Should -Invoke Start-Sleep -Times 1 -Exactly
+      $script:boots.Count | Should -Be 0
     }
 
     It 'reports prerequisite restarts and stops before role installation' {
@@ -96,8 +325,81 @@ Describe 'Exchange setup profiles' {
       Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
     }
 
+    It 'requests a reboot on staging even when prerequisites did not need one' {
+      $script:PrerequisitesOnly = $true
+      $script:ExtendServiceTimeout = $true
+      Mock Invoke-Command -RemoveParameterType Session {
+        @{ RebootRequired = $true }
+      }
+
+      $result = Invoke-InstallPhase
+      $result.success | Should -BeTrue
+      $result.rebootRequired | Should -BeTrue
+      Should -Invoke Invoke-Command -Exactly -Times 1 -ParameterFilter {
+        $Session -eq 'simulated session' -and $ArgumentList -and $ArgumentList[0] -eq 'Stage'
+      }
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+    }
+
+    It 'blocks Setup until the staged service timeout takes effect' {
+      $script:LocalInstall = $true
+      Mock Assert-LocalMailboxTarget {}
+      Mock Get-ExchangeServiceTimeoutScript {
+        {
+          @{ RebootRequired = $true }
+        }
+      }
+
+      $result = Invoke-InstallPhase
+      $result.success | Should -BeFalse
+      $result.rebootRequired | Should -BeTrue
+      $result.error | Should -Match 'Restart'
+      Should -Invoke Invoke-SetupExeStep -Exactly -Times 0
+    }
+
+    It 'restores the original timeout after Setup success is <success>' -TestCases @(
+      @{ success = $true }
+      @{ success = $false }
+    ) {
+      param(
+        [bool]
+        $success
+      )
+
+      $script:LocalInstall = $true
+      $script:installed = $success
+      $script:restored = $null
+      Mock Assert-LocalMailboxTarget {}
+      Mock Invoke-SetupExeStep { @{ Success = $script:installed } }
+      Mock Get-ExchangeServiceTimeoutScript {
+        {
+          param(
+            $Action,
+
+            $ExpectedState
+          )
+
+          if ($Action -eq 'Restore') {
+            $script:restored = $ExpectedState
+          }
+          else {
+            @{
+              State          = 'absent|123'
+              RebootRequired = $false
+            }
+          }
+        }
+      }
+
+      $result = Invoke-InstallPhase
+      $result.success | Should -Be $success
+      $result.rebootRequired | Should -BeTrue
+      $script:restored | Should -Be 'absent|123'
+    }
+
     It 'uses the current sign-in for local Mailbox Setup without repeating downloads' {
       $script:LocalInstall = $true
+      Mock Get-ExchangeServiceTimeoutScript { {} }
       Mock Assert-LocalMailboxTarget {}
 
       (Invoke-InstallPhase).success | Should -BeTrue
@@ -137,7 +439,8 @@ Describe 'Exchange setup profiles' {
     }
   }
 
-  It 'installs SE Mailbox with the v14 runtime and URL Rewrite before Setup adds remaining features' {
+  It 'installs SE Mailbox with the v14 runtime, URL Rewrite and Windows components before Setup' {
+    Mock Invoke-Command -RemoveParameterType Session { 'Server' } -ParameterFilter { $ScriptBlock -match 'InstallationType' }
     $Mode = 'Full'
     $ExchangeVersion = 'SE-CU1'
     $script:exchangeProfile = Get-ExchangePrerequisiteProfile -Version $ExchangeVersion -Mode $Mode
@@ -466,6 +769,7 @@ Describe 'Exchange setup profiles' {
       Mock Invoke-Command -RemoveParameterType Session -ParameterFilter { $ArgumentList -and $ArgumentList[0] -is [array] } -MockWith {
         @{ Missing = @() }
       }
+      Mock Invoke-Command -RemoveParameterType Session { 'Server' } -ParameterFilter { $ScriptBlock -match 'InstallationType' }
     }
 
     It 'accepts level <level> for <version> <role>' -TestCases @(
