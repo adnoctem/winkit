@@ -61,9 +61,9 @@ and run Exchange Setup. Prepare checks directory access before installing prereq
 
 ## Stage prerequisites and install Exchange SE CU1
 
-Use this split workflow if Setup cannot authenticate to AD through the remote session. Complete Validate and Prepare first. Join the Mailbox
-server to the domain and mount the CU1 DVD as `D:` before running these commands. From the installed toolkit on the management computer with
-Internet access, stage the Microsoft prerequisites. The prerequisite phase can restart the server to finish adding features.
+Use this split workflow if Setup cannot authenticate to AD through the remote session. Join the Mailbox server to the domain and mount the
+CU1 DVD as `D:`. From the installed toolkit on the management computer with Internet access, validate the server and stage the Microsoft
+prerequisites. The prerequisite phase can restart the server to finish adding features.
 
 ```powershell
 $remote = @{
@@ -75,24 +75,90 @@ $remote = @{
   ExchangeMediaPath = 'D:\Setup.exe'
   ExchangeVersion   = 'SE-CU1'
 }
+.\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 @remote -Phase Validate
+```
+
+After validation succeeds, run the staging command. It installs the
+[Windows components for SE CU1](https://learn.microsoft.com/en-us/exchange/plan-and-deploy/prerequisites) for Server Core or Desktop
+Experience before Setup runs its readiness checks. Allow time for Windows to finish servicing and restart. If Setup reports
+`PendingRebootWindowsComponents`, restart the Mailbox server and repeat staging before retrying Setup.
+
+If the server needs extra time to start services, append `-ExtendServiceTimeout` to the staging command. The switch raises the Windows
+service startup timeout to 60 seconds for **all services on the Mailbox server**. It preserves longer settings.
+[Windows applies a changed timeout at restart](https://learn.microsoft.com/en-us/troubleshoot/windows-server/system-management-components/service-not-start-events-7000-7011-time-out-error).
+
+```powershell
 .\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 @remote -Phase Install -PrerequisitesOnly
 ```
 
-Continue only after staging succeeds. If the result requests a reboot, restart the Mailbox server first. From the installed toolkit on that
-server, use an elevated domain sign-in with Exchange installation rights and local WinRM enabled. The following command accepts the Exchange
-license with diagnostic data sharing off. It checks the domain and prepared organization and runs unattended Mailbox Setup under the current
-identity. It makes no prerequisite downloads. Keep the session open until it finishes.
+After successful staging, restart the Mailbox server if requested. [Prepare Active Directory](#prepare-active-directory-for-exchange) if you
+have not already done so. Local SE CU1 Prepare and Install keep the operator's Windows profile loaded during Setup, even when WinRM
+restarts. Use an elevated domain sign-in with Exchange installation rights and local WinRM enabled. Keep the session open.
+
+Run the following command on the Mailbox server. It checks the prepared organization and runs unattended Setup with diagnostic data sharing
+off. It accepts the Exchange license and makes no prerequisite downloads.
 
 ```powershell
 .\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 -LocalInstall -ExchangeVersion SE-CU1 `
   -DomainName 'corp.example.com' -OrganizationName 'Contoso' -ExchangeMediaPath 'D:\Setup.exe'
 ```
 
-If Setup stops or times out, check `C:\ExchangeSetupLogs\ExchangeSetup.log` before retrying. Preserve any Setup recovery markers. After
-success and the required restart, return to the management computer and verify with the same parameters.
+Local Install restores the previous timeout after the Setup attempt, including a failed attempt. Restart after Setup exits to apply the
+restored value. If Setup stops or times out, check `C:\ExchangeSetupLogs\ExchangeSetup.log` before retrying. Preserve Setup recovery
+markers.
+
+If you cancel between staging and Local Install or terminate the script, check `HKLM:\SYSTEM\CurrentControlSet\Control` on the Mailbox
+server. The `WinkitExchangeServiceTimeout` value records the prior `ServicesPipeTimeout` in milliseconds (or `absent`) followed by a pipe
+and the startup event record ID. If an administrator changed the timeout, reconcile the values before continuing. Otherwise, when abandoning
+the install, restore the original DWORD or remove it if originally absent, then remove the backup and restart.
+
+After a successful installation and restart, return to the management computer and verify with the same parameters.
 
 ```powershell
 .\scripts\Server\Exchange\Initialize-ExchangeServer.ps1 @remote -Phase Verify
+```
+
+## Check a domain controller or Exchange server
+
+Run these checks from the [installed toolkit](#open-the-installed-toolkit). Use an account with WinRM access and permission to read the
+target's services and event logs. The domain controller needs AD PowerShell tools and `dcdiag`. For a Mailbox server, use a domain computer
+that can resolve the server's full DNS name and connect to its Exchange PowerShell endpoint with Kerberos. The account needs permission to
+run `Get-ExchangeServer` and `Get-MailboxDatabase`.
+
+Replace the example hostnames and enter your domain credentials when prompted.
+
+```powershell
+$credential = Get-Credential
+$dc = .\scripts\Server\ADDS\Test-ADController.ps1 -Server dc01.corp.example.com -Credential $credential -PassThru
+$dc.diagnostics | Where-Object Status -ne Pass | Format-Table -Wrap
+
+$mail = .\scripts\Server\Exchange\Test-ExchangeServer.ps1 -Server ex01.corp.example.com -Credential $credential -PassThru
+$mail.diagnostics | Where-Object Status -in Warn, Fail | Format-Table -Wrap
+```
+
+Both scripts emit one JSON record by default. Use `-PassThru` for an object as above or append records with
+`-OutputPath "$HOME\server-health.jsonl"`. Check `$LASTEXITCODE` immediately after each call. A failure returns 1. Both `pass` and `warn`
+return 0, so check the report's `status` for warnings. Use `-DryRun` to run the built-in checks without appending files or running external
+Health Checker software.
+
+- **AD** checks services, directory levels, role owners, replication failures, SYSVOL, NETLOGON, the time source and recent errors. The DNS
+  test checks record registration. A local clock source or unrecognized `dcdiag` output warrants review.
+- **Exchange** checks Mailbox services, server identity, role, version and database mount state. Stopped optional manual or disabled
+  services are skipped. A missing or unconfirmed database raises a warning. Use `-Mode ManagementTools` on a tools computer to check the
+  management snap-in, local disks, time source and recent Exchange errors. Test mail delivery separately.
+- **Optional Mailbox report**. With `-IncludeHealthChecker`, the management computer downloads
+  [Microsoft's Health Checker](https://microsoft.github.io/CSS-Exchange/Diagnostics/HealthChecker/), verifies its signature and copies it to
+  the server. Use local administrator and Organization Management rights. Review the files listed in the result. A successful run confirms
+  report generation. Explicit CVE findings in the text report produce a warning. Other recommendations still need manual review. If the wait
+  expires, check the reported directory before retrying.
+
+If Health Checker cannot open Exchange PowerShell from WinRM, sign in directly to the Mailbox server as an authorized administrator. In an
+elevated console, open the installed toolkit there. Substitute the verified script path from the failure details or the location of your own
+signed Microsoft copy. This command runs only Health Checker in a new report directory. It verifies the signature again and leaves the
+source file in place.
+
+```powershell
+.\scripts\Server\Exchange\Test-ExchangeServer.ps1 -LocalHealthCheckerPath 'D:\Audit\HealthChecker.ps1' -PassThru
 ```
 
 ## Back up and restore DHCP
