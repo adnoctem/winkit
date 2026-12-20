@@ -231,6 +231,40 @@ Describe 'Server health checks' {
       (Get-DcdiagFinding $run Services).Status | Should -Be Fail
     }
 
+    It 'requires inbound evidence when another writable controller exists' {
+      $directory = @{
+        Domain          = 'corp.example.com'
+        Forest          = 'corp.example.com'
+        Domains         = 1
+        Controllers     = 2
+        DomainPartition = 'DC=corp,DC=example,DC=com'
+        ExpectsInbound  = $true
+      }
+      $rows = Get-DirectoryFinding $directory 'dc01.corp.example.com'
+      ($rows | Where-Object Name -EQ Inbound).Status | Should -Be Fail
+
+      $directory.Inbound = @(
+        @{
+          Partition                      = $directory.DomainPartition
+          Partner                        = 'dc02'
+          LastReplicationSuccess         = Get-Date
+          LastReplicationResult          = 0
+          ConsecutiveReplicationFailures = 0
+        }
+      )
+      $rows = Get-DirectoryFinding $directory 'dc01.corp.example.com'
+      ($rows | Where-Object Name -EQ Inbound).Status | Should -Be Pass
+
+      $directory.Inbound[0].Partition = 'CN=Configuration,DC=corp,DC=example,DC=com'
+      $rows = Get-DirectoryFinding $directory 'dc01.corp.example.com'
+      @($rows | Where-Object { $_.Name -eq 'Inbound' -and $_.Status -eq 'Fail' }).Count | Should -Be 1
+
+      $directory.Inbound[0].Partition = $directory.DomainPartition
+      $directory.Inbound[0].LastReplicationResult = 5
+      $rows = Get-DirectoryFinding $directory 'dc01.corp.example.com'
+      ($rows | Where-Object Name -EQ Inbound).Status | Should -Be Fail
+    }
+
     It 'distinguishes single-domain and multi-domain FSMO ownership' {
       $directory = @{
         Domain               = 'corp.example.com'

@@ -25,15 +25,13 @@
     Join     - Domain join via Add-Computer (with optional rename through
                -NewComputerName), controlled reboot. Skipped when the target
                is already a member of the expected domain.
-    Promote  - Idempotent AD-Domain-Services feature install, then
-               Install-ADDSDomainController with an explicitly supplied DSRM
-               password (avoids the known interactive-prompt hang/bug), a
-               controlled reboot, and - unless -SkipDnsClientConfig - the
-               recommended post-promotion DNS client configuration (the new DC
-               points at itself via loopback, with the existing DC as
-               secondary).
+    Promote  - Installs AD-Domain-Services if needed, promotes the member
+               with an explicit DSRM password and schedules a restart in
+               the same remote command. After confirming a new Windows boot,
+               sets client DNS to loopback with the existing DC as secondary
+               unless -SkipDnsClientConfig is specified.
     Verify   - AD readiness polling (SYSVOL/NETLOGON + Get-ADDomain),
-               replication health (repadmin /replsummary), the _msdcs SRV
+               inbound replication partner health, the _msdcs SRV
                record, core service states, and the domain controller list
                with Global Catalog confirmation.
     FSMO     - Only with -TransferFsmoRoles: moves all five FSMO roles
@@ -66,6 +64,19 @@
 .PARAMETER Credential
   Domain account with rights to join the domain, promote a DC, and (for the
   optional phases) transfer FSMO roles / demote the old DC.
+
+.PARAMETER LocalCredential
+  Local administrator for Validate, Join and scheduling the join restart on a workgroup server.
+  Supply the domain account separately with -Credential for the join and all later phases.
+
+.PARAMETER DemotedAdministratorPassword
+  Secure password for the local Administrator account after demotion. Required for live demotion.
+
+.PARAMETER DryRun
+  Preview requested operations without submitting changes or appending the report.
+
+.PARAMETER PassThru
+  Suppress console summaries and return the phase objects.
 
 .PARAMETER DomainName
   Fully qualified domain name of the existing domain, e.g. company.com.
@@ -114,7 +125,7 @@
   WinRM session operation timeout.
 
 .EXAMPLE
-  PS> ./Add-ADController.ps1 -Server 192.0.2.11 -Credential $domainAdmin -DomainName company.com -SafeModeAdministratorPassword $dsrm -TransferFsmoRoles -DemoteOldController dc01 -ConfirmDemotion
+  PS> ./Add-ADController.ps1 -Server 192.0.2.11 -Credential $domainAdmin -DomainName company.com -SafeModeAdministratorPassword $dsrm -TransferFsmoRoles -DemoteOldController dc01 -ConfirmDemotion -LocalCredential $local -DemotedAdministratorPassword $localPassword
   Full migration: join, promote, verify, transfer FSMO roles, demote dc01.
 
 .EXAMPLE
@@ -137,6 +148,8 @@
 .NOTES
   Author: MVProwess <info@mvprowess.com>
   License: MIT
+  Server Core: Supported.
+  SYSTEM account: Use an operator session with explicit credentials.
 #>
 
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Carriage-return progress lines require Write-Host for in-place console updates.')]
@@ -157,53 +170,89 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param (
   [Parameter(Mandatory = $true)]
-  [string]$Server,
+  [string]
+  $Server,
 
   [Parameter(Mandatory = $true)]
-  [pscredential]$Credential,
+  [pscredential]
+  $Credential,
 
   [Parameter(Mandatory = $true)]
-  [string]$DomainName,
+  [string]
+  $DomainName,
+
+  [pscredential]
+  $LocalCredential,
+
+  [securestring]
+  $DemotedAdministratorPassword,
 
   [Parameter(Mandatory = $true)]
-  [securestring]$SafeModeAdministratorPassword,
+  [securestring]
+  $SafeModeAdministratorPassword,
 
   [Parameter(Mandatory = $false)]
-  [string]$ExistingDomainController,
+  [string]
+  $ExistingDomainController,
 
   [Parameter(Mandatory = $false)]
-  [string]$NewComputerName,
+  [string]
+  $NewComputerName,
 
   [Parameter(Mandatory = $false)]
-  [string]$SiteName = 'Default-First-Site-Name',
+  [string]
+  $SiteName = 'Default-First-Site-Name',
 
   [Parameter(Mandatory = $false)]
-  [switch]$TransferFsmoRoles,
+  [switch]
+  $TransferFsmoRoles,
 
   [Parameter(Mandatory = $false)]
-  [string]$DemoteOldController,
+  [string]
+  $DemoteOldController,
 
   [Parameter(Mandatory = $false)]
-  [switch]$ConfirmDemotion,
+  [switch]
+  $ConfirmDemotion,
 
   [Parameter(Mandatory = $false)]
-  [switch]$SkipDnsClientConfig,
+  [switch]
+  $SkipDnsClientConfig,
 
   [Parameter(Mandatory = $false)]
   [ValidateSet('Validate', 'Join', 'Promote', 'Verify', 'FSMO', 'Demote')]
-  [string]$Phase,
+  [string]
+  $Phase,
 
   [Parameter(Mandatory = $false)]
-  [switch]$Finish,
+  [switch]
+  $Finish,
 
   [Parameter(Mandatory = $false)]
-  [string]$OutputPath,
+  [string]
+  $OutputPath,
 
   [Parameter(Mandatory = $false)]
-  [int]$OperationTimeoutMinutes = 30
+  [ValidateRange(1, 1440)]
+  [int]
+  $OperationTimeoutMinutes = 30,
+
+  [switch]
+  $DryRun,
+
+  [switch]
+  $PassThru
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
+
+if ($DryRun) {
+  Import-Module -Name CimCmdlets, SmbShare -ErrorAction Stop
+  $WhatIfPreference = $true
+}
+if (-not $LocalCredential) {
+  $LocalCredential = $Credential
+}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -249,7 +298,7 @@ function Write-PhaseEnvelope {
   }
 
   $json = $envelope | ConvertTo-Json -Depth 6 -Compress
-  if ($OutputPath) {
+  if ($OutputPath -and $PSCmdlet.ShouldProcess($OutputPath, 'Append phase report')) {
     Add-Content -LiteralPath $OutputPath -Value $json -Encoding UTF8
   }
 
@@ -369,20 +418,28 @@ function Test-TargetPendingReboot {
   $pendingScript = {
     $indicators = @()
 
-    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
-      $indicators += 'CBS RebootPending'
+    $cbs = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+    foreach ($key in 'RebootPending', 'RebootInProgress', 'PackagesPending') {
+      if (Test-Path -LiteralPath "$cbs\$key" -ErrorAction Stop) {
+        $indicators += "CBS $key"
+      }
     }
-    $cbs = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing' -ErrorAction SilentlyContinue
-    if ($cbs -and (($cbs.PSObject.Properties.Name -contains 'RebootInProgress') -or ($cbs.PSObject.Properties.Name -contains 'PackagesPending'))) {
-      $indicators += 'CBS servicing state'
-    }
+
     $sessionManagerPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
-    if (Test-Path -LiteralPath (Join-Path -Path $sessionManagerPath -ChildPath 'PendingFileRenameOperations')) {
-      $indicators += 'PendingFileRenameOperations'
+    $manager = Get-ItemProperty -LiteralPath $sessionManagerPath -ErrorAction Stop
+    foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+      $property = $manager.PSObject.Properties[$name]
+      if ($property -and ($property.Value -join '').Trim()) {
+        $indicators += $name
+      }
     }
-    if (Test-Path -LiteralPath (Join-Path -Path $sessionManagerPath -ChildPath 'PendingFileRenameOperations2')) {
-      $indicators += 'PendingFileRenameOperations2'
+
+    $update = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update'
+    if ((Test-Path -LiteralPath "$update\RebootRequired" -ErrorAction Stop) -or
+      (Test-Path -LiteralPath "$update\PostRebootReporting" -ErrorAction Stop)) {
+      $indicators += 'Windows Update'
     }
+
     $runOnce = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -ErrorAction SilentlyContinue
     if ($runOnce -and ($runOnce.PSObject.Properties.Name -contains 'DVDRebootSignal')) {
       $indicators += 'DVDRebootSignal'
@@ -391,10 +448,7 @@ function Test-TargetPendingReboot {
     if ($netlogon -and (($netlogon.PSObject.Properties.Name -contains 'JoinDomain') -or ($netlogon.PSObject.Properties.Name -contains 'AvoidSpnSet'))) {
       $indicators += 'Netlogon join'
     }
-    $autoUpdate = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update' -ErrorAction SilentlyContinue
-    if ($autoUpdate -and (($autoUpdate.PSObject.Properties.Name -contains 'RebootRequired') -or ($autoUpdate.PSObject.Properties.Name -contains 'PostRebootReporting'))) {
-      $indicators += 'Windows Update'
-    }
+
     try {
       $ccm = Get-CimInstance -Namespace 'root\ccm\clientsdk' -ClassName CCM_ClientUtilities -ErrorAction SilentlyContinue
       if ($ccm -and [bool]($ccm.DetermineIfRebootPending()).RebootPending) {
@@ -423,6 +477,9 @@ function Test-TargetPendingReboot {
 
   try {
     $result = Invoke-Command -Session $Session -ScriptBlock $pendingScript -ErrorAction Stop
+    if ($result.PendingReboot -isnot [bool]) {
+      throw 'The target returned no reboot status.'
+    }
   }
   catch {
     if ($null -ne $Diagnostics) {
@@ -524,6 +581,21 @@ function Test-DomainFunctionalLevel {
 # Phase: Validate
 # ---------------------------------------------------------------------------
 
+function Get-ReplicaRoleState {
+  # A clean demotion leaves the feature installed with a disabled NTDS service.
+  $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+  $ntds = Get-CimInstance -ClassName Win32_Service -Filter "Name='NTDS'" -ErrorAction Stop
+  $configured = ($ntds -and ($ntds.State -ne 'Stopped' -or $ntds.StartMode -ne 'Disabled')) -or
+  (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' -ErrorAction Stop) -or
+  (Test-Path -LiteralPath "$env:SystemRoot\NTDS\ntds.dit" -ErrorAction Stop)
+
+  [pscustomobject]@{
+    DomainRole     = $computerSystem.DomainRole
+    Domain         = $computerSystem.Domain
+    NTDSConfigured = $configured
+  }
+}
+
 function Invoke-ValidatePhase {
   [CmdletBinding(SupportsShouldProcess = $true)]
   param()
@@ -540,7 +612,7 @@ function Invoke-ValidatePhase {
     $trustedHosts = ''
   }
 
-  $isTrusted = ($trustedHosts.Trim() -eq '*') -or (($trustedHosts -split ',') | Where-Object { $_.Trim() -eq $Server })
+  $isTrusted = (([string]$trustedHosts).Trim() -eq '*') -or (($trustedHosts -split ',') | Where-Object { $_.Trim() -eq $Server })
   if (-not $isTrusted) {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Validate' -Status 'Failed' -Detail "Target not in TrustedHosts. Remediate with: Set-Item WSMan:\localhost\Client\TrustedHosts -Value $Server -Concatenate"
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'WinRM TrustedHosts prerequisite not met.'
@@ -548,7 +620,7 @@ function Invoke-ValidatePhase {
   Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Validate' -Status 'Completed' -Detail 'TrustedHosts prerequisite met.'
 
   # 2. Session + negotiated authentication mechanism.
-  $session = New-TargetSession -SessionCredential $Credential -Diagnostics $diagnostics
+  $session = New-TargetSession -SessionCredential $LocalCredential -Diagnostics $diagnostics
   if (-not $session) {
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
   }
@@ -563,7 +635,7 @@ function Invoke-ValidatePhase {
       $scheme = $null
     }
     if ($scheme -ne 'https') {
-      Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+      Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
       Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Validate' -Status 'Failed' -Detail 'Session negotiated Basic authentication without HTTPS transport.'
       return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Authentication is Basic over plain HTTP. SecureString parameters (DSRM password) require Kerberos/Negotiate or an HTTPS WinRM listener.'
     }
@@ -581,41 +653,31 @@ function Invoke-ValidatePhase {
   }
   $pendingReboot = Test-TargetPendingReboot -Session $session -Diagnostics $diagnostics
   if ($pendingReboot) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'A reboot is pending on the target. Reboot it and re-run before proceeding.'
   }
 
   # 4. DSRM password complexity, validated client-side.
   if (-not (Test-DsrmPasswordComplexity -Password $SafeModeAdministratorPassword)) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target 'DSRM' -Source 'ADDS' -Action 'Validate' -Status 'Failed' -Detail 'Password does not meet AD complexity requirements.'
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The DSRM password fails AD complexity requirements (at least 8 characters, three of four character classes).'
   }
   Add-OperationResult -Results $diagnostics -Target 'DSRM' -Source 'ADDS' -Action 'Validate' -Status 'Completed' -Detail 'DSRM password meets complexity requirements.'
 
   # 5. Domain-role state: already a DC -> short-circuit; partial state -> fail.
-  $stateScript = {
-    $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
-    $ntds = Get-Service -Name NTDS -ErrorAction SilentlyContinue
-    [pscustomobject]@{
-      DomainRole    = $computerSystem.DomainRole
-      Domain        = $computerSystem.Domain
-      NTDSInstalled = ($null -ne $ntds)
-    }
-  }
-
   $state = $null
   try {
-    $state = Invoke-Command -Session $session -ScriptBlock $stateScript -ErrorAction Stop
+    $state = Invoke-Command -Session $session -ScriptBlock ${function:Get-ReplicaRoleState} -ErrorAction Stop
   }
   catch {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Validate' -Status 'Failed' -Detail (Get-RedactedError $_)
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
   }
 
   if ($state.DomainRole -ge 4) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     if ($state.Domain -eq $DomainName) {
       Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Validate' -Status 'Completed' -Detail "Target is already a domain controller of $DomainName; remaining checks skipped."
       return Write-PhaseEnvelope -PhaseName 'validate' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
@@ -624,10 +686,10 @@ function Invoke-ValidatePhase {
     return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Target is already a domain controller in $($state.Domain); expected $DomainName."
   }
 
-  if ($state.NTDSInstalled) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-    Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Validate' -Status 'Failed' -Detail 'NTDS service present but machine is not a domain controller - partial promotion state.'
-    return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The target is in a partially promoted state (NTDS present, not a DC). Do not re-attempt automatically; rebuild from a clean snapshot, then re-run.'
+  if ($state.NTDSConfigured) {
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+    Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Validate' -Status 'Failed' -Detail 'NTDS appears configured on a server that does not report a DC role.'
+    return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Check for an incomplete promotion or demotion before retrying. The script will not overwrite existing directory state.'
   }
 
   # 6. Domain/forest functional levels (best effort here; hard gate in Promote).
@@ -635,12 +697,12 @@ function Invoke-ValidatePhase {
   if ($functionalLevel) {
     Add-OperationResult -Results $diagnostics -Target $DomainName -Source 'FunctionalLevel' -Action 'Check' -Status $(if ($functionalLevel.MeetsRequirement) { 'Completed' } else { 'Failed' }) -Detail "Domain: $($functionalLevel.DomainName) ($($functionalLevel.DomainLevel)), Forest: $($functionalLevel.ForestName) ($($functionalLevel.ForestLevel))"
     if (-not $functionalLevel.MeetsRequirement) {
-      Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+      Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
       return Write-PhaseEnvelope -PhaseName 'validate' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "The domain/forest functional level must be at least Windows Server 2016 for a Windows Server 2025 DC. Raise it explicitly (Set-ADDomainMode / Set-ADForestMode) and re-run."
     }
   }
 
-  Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+  Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
   Write-PhaseEnvelope -PhaseName 'validate' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
 }
 
@@ -655,7 +717,7 @@ function Invoke-JoinPhase {
   $startedAt = (Get-Date).ToUniversalTime().ToString('o')
   $diagnostics = New-Object System.Collections.ArrayList
 
-  $session = New-TargetSession -SessionCredential $Credential -Diagnostics $diagnostics
+  $session = New-TargetSession -SessionCredential $LocalCredential -Diagnostics $diagnostics
   if (-not $session) {
     return Write-PhaseEnvelope -PhaseName 'join' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Could not establish a WinRM session to the target.'
   }
@@ -673,32 +735,32 @@ function Invoke-JoinPhase {
     $state = Invoke-Command -Session $session -ScriptBlock $stateScript -ErrorAction Stop
   }
   catch {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Join' -Status 'Failed' -Detail (Get-RedactedError $_)
     return Write-PhaseEnvelope -PhaseName 'join' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
   }
 
   if ($state.DomainRole -ge 4) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Join' -Status 'Failed' -Detail 'Target is already a domain controller; a DC cannot be domain-joined as a member.'
     return Write-PhaseEnvelope -PhaseName 'join' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The target is already a domain controller.'
   }
 
   if ($state.DomainRole -in @(1, 3) -and $state.Domain -eq $DomainName) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Join' -Status 'Skipped' -Detail "Already a member of $DomainName; join skipped."
     return Write-PhaseEnvelope -PhaseName 'join' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
   if ($state.DomainRole -in @(1, 3)) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Join' -Status 'Failed' -Detail "Already a member of $($state.Domain), expected $DomainName."
     return Write-PhaseEnvelope -PhaseName 'join' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "The target is already joined to $($state.Domain). Unjoin it manually before re-running."
   }
 
   if (-not $PSCmdlet.ShouldProcess($Server, "Join domain $DomainName")) {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Join' -Status 'Skipped' -Detail 'WhatIf - domain join skipped.'
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'join' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
@@ -715,18 +777,18 @@ function Invoke-JoinPhase {
     if ($newName) {
       $arguments.NewName = $newName
     }
-    Add-Computer @arguments
+    Add-Computer @arguments -ErrorAction Stop
   }
 
   try {
     $null = Invoke-Command -Session $session -ScriptBlock $joinScript -ArgumentList $DomainName, $Credential, $NewComputerName -ErrorAction Stop
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Join' -Status 'Completed' -Detail "Joined to $DomainName; reboot required."
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'join' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $true
   }
   catch {
     $message = Get-RedactedError $_
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Join' -Status 'Failed' -Detail $message
     return Write-PhaseEnvelope -PhaseName 'join' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $message
   }
@@ -750,40 +812,30 @@ function Invoke-PromotePhase {
 
   # Re-check pending reboot: a partial run may have left a stale flag.
   if (Test-TargetPendingReboot -Session $session -Diagnostics $diagnostics) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'A reboot is pending on the target. Reboot it and re-run before promoting.'
   }
 
   # Hard functional-level gate (post-join the target must reach the domain).
   $functionalLevel = Test-DomainFunctionalLevel -Session $session -Diagnostics $diagnostics
-  if ($functionalLevel -and -not $functionalLevel.MeetsRequirement) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+  if (-not $functionalLevel -or -not $functionalLevel.MeetsRequirement) {
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "The domain/forest functional level must be at least Windows Server 2016 for a Windows Server 2025 DC. Raise it explicitly (Set-ADDomainMode / Set-ADForestMode) and re-run."
   }
 
   # State detection: never re-attempt promotion against an existing DC.
-  $stateScript = {
-    $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
-    $ntds = Get-Service -Name NTDS -ErrorAction SilentlyContinue
-    [pscustomobject]@{
-      DomainRole    = $computerSystem.DomainRole
-      Domain        = $computerSystem.Domain
-      NTDSInstalled = ($null -ne $ntds)
-    }
-  }
-
   $state = $null
   try {
-    $state = Invoke-Command -Session $session -ScriptBlock $stateScript -ErrorAction Stop
+    $state = Invoke-Command -Session $session -ScriptBlock ${function:Get-ReplicaRoleState} -ErrorAction Stop
   }
   catch {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Failed' -Detail (Get-RedactedError $_)
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
   }
 
   if ($state.DomainRole -ge 4) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     if ($state.Domain -eq $DomainName) {
       Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Skipped' -Detail "Already promoted to $DomainName; no-op."
       return Write-PhaseEnvelope -PhaseName 'promote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
@@ -792,10 +844,15 @@ function Invoke-PromotePhase {
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Target is already a domain controller in $($state.Domain); expected $DomainName."
   }
 
-  if ($state.NTDSInstalled) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-    Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Failed' -Detail 'NTDS service present but machine is not a domain controller - partial promotion state.'
-    return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The target is in a partially promoted state (NTDS present, not a DC). Do not re-attempt automatically; rebuild from a clean snapshot, then re-run.'
+  if ($state.NTDSConfigured) {
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+    Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Failed' -Detail 'NTDS appears configured on a server that does not report a DC role.'
+    return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'Check for an incomplete promotion or demotion before retrying. The script will not overwrite existing directory state.'
+  }
+
+  if ($state.DomainRole -ne 3 -or $state.Domain -ne $DomainName) {
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+    throw "Promotion requires a member server joined to $DomainName."
   }
 
   # Capture the current primary DNS server for the post-promotion DNS client
@@ -825,7 +882,7 @@ function Invoke-PromotePhase {
       if (-not $installed) {
         $installResult = Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools -Confirm:$false
         $installed = [bool]$installResult.Success
-        $rebootRequired = [bool]$installResult.RestartNeeded
+        $rebootRequired = $installResult.RestartNeeded -ne 'No'
       }
       [pscustomobject]@{
         Installed      = $installed
@@ -837,43 +894,61 @@ function Invoke-PromotePhase {
       $featureState = Invoke-Command -Session $session -ScriptBlock $featureScript -ErrorAction Stop
       Add-OperationResult -Results $diagnostics -Target 'AD-Domain-Services' -Source 'WindowsFeature' -Action 'Install' -Status $(if ($featureState.Installed) { 'Completed' } else { 'Failed' }) -Detail "installed: $($featureState.Installed), rebootRequiredByFeature: $($featureState.RebootRequired)"
       if (-not $featureState.Installed -or $featureState.RebootRequired) {
-        Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+        Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
         return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText 'The AD-Domain-Services feature install failed or requires a reboot. Reboot the target and re-run.'
       }
     }
     catch {
-      Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+      Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
       Add-OperationResult -Results $diagnostics -Target 'AD-Domain-Services' -Source 'WindowsFeature' -Action 'Install' -Status 'Failed' -Detail (Get-RedactedError $_)
       return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
     }
   }
   else {
     Add-OperationResult -Results $diagnostics -Target 'AD-Domain-Services' -Source 'WindowsFeature' -Action 'Install' -Status 'Skipped' -Detail 'WhatIf - feature install skipped.'
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
-  if (-not $PSCmdlet.ShouldProcess($Server, "Promote to domain controller of $DomainName")) {
+  if (-not $PSCmdlet.ShouldProcess($Server, "Promote to domain controller of $DomainName and reboot")) {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Skipped' -Detail 'WhatIf - promotion skipped.'
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
   $promoteScript = {
-    param($domainName, $dsrmSecret, $siteName)
+    param(
+      $domainName,
+
+      $dsrmSecret,
+
+      $siteName,
+
+      [pscredential]
+      $domainCredential
+    )
     $ConfirmPreference = 'None'
     $ErrorActionPreference = 'Stop'
     Import-Module ADDSDeployment -ErrorAction Stop
-    Install-ADDSDomainController -DomainName $domainName -SafeModeAdministratorPassword $dsrmSecret -SiteName $siteName -NoRebootOnCompletion:$true -Confirm:$false -Force
+    $previousBoot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks
+    $null = Install-ADDSDomainController -Credential $domainCredential -DomainName $domainName -SafeModeAdministratorPassword $dsrmSecret -SiteName $siteName -NoRebootOnCompletion:$true -Confirm:$false -Force
+
+    # AD DS can reject new WinRM requests until the role change is finalized.
+    # Schedule the restart here while the original command still has its token.
+    & (Join-Path $env:SystemRoot 'System32\shutdown.exe') /r /t 20 /f
+    if ($LASTEXITCODE -ne 0) {
+      throw "AD DS completed but Windows could not schedule the restart (exit $LASTEXITCODE)."
+    }
+    $previousBoot
   }
 
   $promoteJob = $null
   try {
-    $promoteJob = Invoke-Command -Session $session -ScriptBlock $promoteScript -ArgumentList $DomainName, $SafeModeAdministratorPassword, $SiteName -AsJob -ErrorAction Stop
+    $promoteJob = Invoke-Command -Session $session -ScriptBlock $promoteScript -ArgumentList $DomainName, $SafeModeAdministratorPassword, $SiteName, $Credential -AsJob -ErrorAction Stop
   }
   catch {
     $message = Get-RedactedError $_
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Failed' -Detail $message
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $message
   }
@@ -895,27 +970,37 @@ function Invoke-PromotePhase {
   Write-Progress -Activity 'Promoting domain controller' -Completed
 
   if ($promoteTimedOut) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Job -Job $promoteJob -Force -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Unknown' -Detail "Promotion did not complete within the $OperationTimeoutMinutes minute watchdog - state unknown."
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "The promotion did not report back within $OperationTimeoutMinutes minutes. It may have completed or partially completed; detect state with -Phase Validate and resume with -Phase Promote -Finish."
   }
 
   try {
-    $null = Receive-Job -Job $promoteJob -ErrorAction Stop
+    $previousBoot = Receive-Job -Job $promoteJob -ErrorAction Stop
   }
   catch {
     $message = Get-RedactedError $_
     Remove-Job -Job $promoteJob -Force -ErrorAction SilentlyContinue
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Failed' -Detail $message
     return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $message
   }
   Remove-Job -Job $promoteJob -Force -ErrorAction SilentlyContinue
   Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'Promote' -Status 'Completed' -Detail 'Domain controller promotion completed; reboot is required to finalize.'
 
-  # Post-promotion DNS client configuration (article recommendation): self via
-  # loopback, existing DC as secondary.
+  Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+  try {
+    Wait-ReplicaRestart -ComputerName $Server -AfterCredential $Credential -Previous $previousBoot
+    Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Reboot' -Status 'Completed' -Detail 'New boot confirmed after promotion.'
+  }
+  catch {
+    $message = Get-RedactedError $_
+    Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Reboot' -Status 'Failed' -Detail $message
+    return Write-PhaseEnvelope -PhaseName 'promote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $message -RebootRequired $true
+  }
+
+  # Open a fresh connection after the role transition for client DNS settings.
   if (-not $SkipDnsClientConfig) {
     try {
       $secondaryDns = if ($ExistingDomainController) { $ExistingDomainController } else { $currentPrimaryDns }
@@ -927,21 +1012,31 @@ function Invoke-PromotePhase {
         }
         $servers = @('127.0.0.1')
         if ($secondary) {
-          $servers += $secondary
+          $address = $null
+          if (-not [ipaddress]::TryParse($secondary, [ref]$address)) {
+            $address = Resolve-DnsName -Name $secondary -Type A -ErrorAction Stop |
+              Where-Object IPAddress |
+              Select-Object -First 1 -ExpandProperty IPAddress
+          }
+          if (-not $address) {
+            throw "Could not resolve secondary DNS server $secondary."
+          }
+          if ($servers -notcontains $address.ToString()) {
+            $servers += $address.ToString()
+          }
         }
         Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $servers -ErrorAction Stop
         [pscustomobject]@{ Success = $true; Detail = "DNS client set to $($servers -join ', ')." }
       }
-      $dnsResult = Invoke-Command -Session $session -ScriptBlock $dnsConfigScript -ArgumentList $secondaryDns -ErrorAction Stop
-      Add-OperationResult -Results $diagnostics -Target 'DNS Client' -Source 'DNS' -Action 'Configure' -Status $(if ($dnsResult.Success) { 'Completed' } else { 'Warn' }) -Detail $(if ($dnsResult.Success) { $dnsResult.Detail } else { $dnsResult.Detail })
+      $dnsResult = Invoke-Command -ComputerName $Server -Credential $Credential -ScriptBlock $dnsConfigScript -ArgumentList $secondaryDns -ErrorAction Stop
+      Add-OperationResult -Results $diagnostics -Target 'DNS Client' -Source 'DNS' -Action 'Configure' -Status $(if ($dnsResult.Success) { 'Completed' } else { 'Warn' }) -Detail $dnsResult.Detail
     }
     catch {
       Add-OperationResult -Results $diagnostics -Target 'DNS Client' -Source 'DNS' -Action 'Configure' -Status 'Warn' -Detail "DNS client configuration failed: $(Get-RedactedError $_)"
     }
   }
 
-  Remove-PSSession -Session $session -ErrorAction SilentlyContinue
-  Write-PhaseEnvelope -PhaseName 'promote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -RebootRequired $true
+  Write-PhaseEnvelope -PhaseName 'promote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
 }
 
 # ---------------------------------------------------------------------------
@@ -978,8 +1073,19 @@ function Invoke-VerifyPhase {
 
   # AD-specific readiness poll (SYSVOL/NETLOGON + Get-ADDomain on localhost).
   $readinessScript = {
-    $sysvol = Test-Path -LiteralPath '\\localhost\SYSVOL'
-    $netlogon = Test-Path -LiteralPath '\\localhost\NETLOGON'
+    $sysvol = $false
+    $netlogon = $false
+    foreach ($name in 'SYSVOL', 'NETLOGON') {
+      $share = Get-SmbShare -Name $name -ErrorAction SilentlyContinue
+      if ($share -and (Test-Path -LiteralPath $share.Path -PathType Container -ErrorAction Stop)) {
+        if ($name -eq 'SYSVOL') {
+          $sysvol = $true
+        }
+        else {
+          $netlogon = $true
+        }
+      }
+    }
     $adOk = $false
     try {
       $null = Get-ADDomain -Server localhost -ErrorAction Stop
@@ -1022,13 +1128,17 @@ function Invoke-VerifyPhase {
   Add-OperationResult -Results $diagnostics -Target $Server -Source 'AD' -Action 'Readiness' -Status $(if ($ready) { 'Completed' } else { 'Failed' }) -Detail "attempts: $attempts, readyAfterSeconds: $readyAfterSeconds"
 
   if (-not $ready) {
-    Remove-PSSession -Session $verifySession -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $verifySession -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'verify' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "AD was not ready after $attempts attempts ($readyAfterSeconds seconds). Check NTDS/Netlogon/DNS service state on the target."
   }
 
   # Deep checks: services, SRV record, replication, DC list + GC.
   $deepCheckScript = {
-    param($domainName)
+    param(
+      [string]
+      $domainName
+    )
+
     $checks = @()
 
     $serviceNames = @('NTDS', 'Netlogon', 'DNS', 'KDC', 'DFSR', 'W32Time')
@@ -1043,48 +1153,50 @@ function Invoke-VerifyPhase {
       }
     }
 
-    $srvRecords = @()
-    try {
-      $srvRecords = @(Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$domainName" -Type SRV -ErrorAction Stop)
+    $dcs = @(Get-ADDomainController -Filter * -Server localhost -ErrorAction Stop)
+    $thisDc = Get-ADDomainController -Identity $env:COMPUTERNAME -Server localhost -ErrorAction Stop
+    if ($thisDc.Domain -ne $domainName) {
+      throw "Expected $domainName but found $($thisDc.Domain)."
     }
-    catch {
-      $srvRecords = @()
-    }
+
+    $records = @(Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$domainName" -Type SRV -ErrorAction Stop |
+        Where-Object { $_.Type -eq 'SRV' -and $_.NameTarget } |
+        ForEach-Object { $_.NameTarget.TrimEnd('.') })
     $checks += [pscustomobject]@{
       Category = 'DNS'
       Name     = 'SRV'
-      Status   = $(if ($srvRecords.Count -gt 0) { 'Pass' } else { 'Fail' })
-      Detail   = "$($srvRecords.Count) _ldap._tcp.dc._msdcs SRV record(s) resolved."
+      Status   = $(if ($records -contains $thisDc.HostName) { 'Pass' } else { 'Fail' })
+      Detail   = "LDAP service targets for $domainName include $($records -join ', '). Expected $($thisDc.HostName)."
     }
 
-    $replOutput = ''
-    $replFailed = $true
-    try {
-      $replOutput = ((& repadmin /replsummary 2>&1) | Out-String)
-      $replFailed = ($replOutput -match 'FAIL')
-    }
-    catch {
-      $replFailed = $true
-    }
+    # Require successful inbound domain replication before relying on a new replica.
+    $partners = @(Get-ADReplicationPartnerMetadata -Target $thisDc.HostName -Partition * -PartnerType Inbound -ErrorAction Stop)
+    $unhealthy = @($partners | Where-Object {
+        -not $_.LastReplicationSuccess -or $null -eq $_.LastReplicationResult -or
+        $_.LastReplicationResult -ne 0 -or $_.ConsecutiveReplicationFailures -gt 0
+      })
+    $failures = @(Get-ADReplicationFailure -Target $thisDc.HostName -Scope Server -ErrorAction Stop |
+        Where-Object { $_.FailureCount -ne 0 })
+    $domainPartition = (Get-ADDomain -Server localhost -ErrorAction Stop).DistinguishedName
+    $hasDomainPartner = $partners.Count -gt 0 -and $partners.Partition -contains $domainPartition
+    $healthy = $hasDomainPartner -and $unhealthy.Count -eq 0 -and $failures.Count -eq 0
     $checks += [pscustomobject]@{
       Category = 'Replication'
-      Name     = 'repadmin'
-      Status   = $(if (-not $replFailed) { 'Pass' } else { 'Warn' })
-      Detail   = $(if (-not $replFailed) { 'repadmin /replsummary shows no failures.' } else { 'repadmin /replsummary reported failures - investigate.' })
+      Name     = 'Inbound'
+      Status   = $(if ($healthy) { 'Pass' } else { 'Fail' })
+      Detail   = "$($partners.Count) inbound links, domain partner present: $hasDomainPartner, $($unhealthy.Count) unhealthy, $($failures.Count) current failures."
     }
 
-    $dcs = @(Get-ADDomainController -Filter * -ErrorAction SilentlyContinue)
-    $thisDc = Get-ADDomainController -Identity $env:COMPUTERNAME -ErrorAction SilentlyContinue
     $checks += [pscustomobject]@{
       Category = 'AD'
       Name     = 'DomainControllers'
-      Status   = 'Pass'
+      Status   = $(if ($dcs.Count -ge 2 -and $dcs.Name -contains $env:COMPUTERNAME) { 'Pass' } else { 'Fail' })
       Detail   = ($dcs | ForEach-Object { $_.Name }) -join ', '
     }
     $checks += [pscustomobject]@{
       Category = 'AD'
       Name     = 'ThisDC'
-      Status   = $(if ($thisDc) { 'Pass' } else { 'Fail' })
+      Status   = $(if ($thisDc.IsGlobalCatalog -and -not $thisDc.IsReadOnly) { 'Pass' } else { 'Fail' })
       Detail   = $(if ($thisDc) { "Registered as DC; Global Catalog: $($thisDc.IsGlobalCatalog)" } else { 'Not found in the domain controller list.' })
     }
 
@@ -1097,17 +1209,17 @@ function Invoke-VerifyPhase {
 
   try {
     $deepCheck = Invoke-Command -Session $verifySession -ScriptBlock $deepCheckScript -ArgumentList $DomainName -ErrorAction Stop
-    Remove-PSSession -Session $verifySession -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $verifySession -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
   }
   catch {
-    Remove-PSSession -Session $verifySession -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $verifySession -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'AD' -Action 'Verify' -Status 'Failed' -Detail (Get-RedactedError $_)
     return Write-PhaseEnvelope -PhaseName 'verify' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
   }
 
   $failedChecks = @($deepCheck.Checks | Where-Object { $_.Status -eq 'Fail' })
   foreach ($entry in $deepCheck.Checks) {
-    Add-OperationResult -Results $diagnostics -Target $entry.Name -Source $entry.Category -Action 'Verify' -Status $(if ($entry.Status -eq 'Pass') { 'Completed' } else { 'Warn' }) -Detail $entry.Detail
+    Add-OperationResult -Results $diagnostics -Target $entry.Name -Source $entry.Category -Action 'Verify' -Status $(if ($entry.Status -eq 'Pass') { 'Completed' } else { 'Failed' }) -Detail $entry.Detail
   }
 
   if ($failedChecks.Count -gt 0) {
@@ -1135,11 +1247,19 @@ function Invoke-FsmoPhase {
 
   if (-not $PSCmdlet.ShouldProcess($Server, 'Transfer all five FSMO roles to the new DC')) {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'FSMO' -Status 'Skipped' -Detail 'WhatIf - FSMO transfer skipped.'
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'fsmo' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
   $fsmoScript = {
+    param(
+      [string]
+      $ExpectedDomain,
+
+      [pscredential]
+      $DomainCredential
+    )
+
     $forest = Get-ADForest -Server localhost -ErrorAction Stop
     $domain = Get-ADDomain -Server localhost -ErrorAction Stop
     $before = [ordered]@{
@@ -1151,7 +1271,21 @@ function Invoke-FsmoPhase {
     }
 
     $roles = @('SchemaMaster', 'DomainNamingMaster', 'PDCEmulator', 'RIDMaster', 'InfrastructureMaster')
-    Move-ADDirectoryServerOperationMasterRole -Identity $env:COMPUTERNAME -OperationMasterRole $roles -Confirm:$false -Force -ErrorAction Stop
+    $target = Get-ADDomainController -Identity $env:COMPUTERNAME -Server localhost -ErrorAction Stop
+    if ($domain.DNSRoot -ne $ExpectedDomain -or $target.IsReadOnly -or $target.Domain -ne $forest.RootDomain) {
+      throw 'All five roles require a writable domain controller in the expected forest root.'
+    }
+
+    # Never fall back to seizure during a planned migration.
+    $move = @{
+      Identity            = $target
+      Server              = $target.HostName
+      Credential          = $DomainCredential
+      OperationMasterRole = $roles
+      Confirm             = $false
+      ErrorAction         = 'Stop'
+    }
+    Move-ADDirectoryServerOperationMasterRole @move
 
     $forestAfter = Get-ADForest -Server localhost -ErrorAction Stop
     $domainAfter = Get-ADDomain -Server localhost -ErrorAction Stop
@@ -1164,28 +1298,28 @@ function Invoke-FsmoPhase {
     }
 
     [pscustomobject]@{
+      Target = $target.HostName
       Before = $before
       After  = $after
     }
   }
 
   try {
-    $result = Invoke-Command -Session $session -ScriptBlock $fsmoScript -ErrorAction Stop
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    $result = Invoke-Command -Session $session -ScriptBlock $fsmoScript -ArgumentList $DomainName, $Credential -ErrorAction Stop
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
   }
   catch {
     $message = Get-RedactedError $_
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'ADDS' -Action 'FSMO' -Status 'Failed' -Detail $message
     return Write-PhaseEnvelope -PhaseName 'fsmo' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $message
   }
 
-  $allTransferred = $true
+  $allTransferred = $result.Target -and $result.After.Count -eq 5 -and $result.Before.Count -eq 5
   foreach ($role in $result.Before.Keys) {
     $beforeHolder = $result.Before[$role]
     $afterHolder = $result.After[$role]
-    $shortName = ($afterHolder -split '\.')[0]
-    $isLocal = ($shortName -eq $env:COMPUTERNAME)
+    $isLocal = $afterHolder -eq $result.Target
     if (-not $isLocal) {
       $allTransferred = $false
     }
@@ -1205,11 +1339,17 @@ function Invoke-FsmoPhase {
 
 function Invoke-DemotePhase {
   [CmdletBinding(SupportsShouldProcess = $true)]
-  param()
+  param(
+    [securestring]
+    $LocalAdminPassword
+  )
 
   $startedAt = (Get-Date).ToUniversalTime().ToString('o')
   $diagnostics = New-Object System.Collections.ArrayList
 
+  if (-not $DemoteOldController) {
+    throw 'Specify the old domain controller with -DemoteOldController.'
+  }
   if (-not $ConfirmDemotion) {
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Failed' -Detail 'Confirmation switch missing.'
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "Demotion of $DemoteOldController is destructive and requires the explicit -ConfirmDemotion switch. Re-run with it after verifying the target."
@@ -1242,6 +1382,7 @@ function Invoke-DemotePhase {
     [pscustomobject]@{
       DomainRole   = $computerSystem.DomainRole
       ComputerName = $env:COMPUTERNAME
+      Domain       = $computerSystem.Domain
       Holders      = $holders
     }
   }
@@ -1251,19 +1392,38 @@ function Invoke-DemotePhase {
     $precheck = Invoke-Command -Session $session -ScriptBlock $precheckScript -ErrorAction Stop
   }
   catch {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Failed' -Detail (Get-RedactedError $_)
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText (Get-RedactedError $_)
   }
 
   if ($precheck.DomainRole -lt 4) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Skipped' -Detail 'Target is not a domain controller - nothing to demote.'
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
-  if ($precheck.ComputerName -eq $Server) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+  try {
+    $survivor = Invoke-Command -ComputerName $Server -Credential $Credential -ErrorAction Stop -ScriptBlock {
+      $controller = Get-ADDomainController -Identity $env:COMPUTERNAME -Server localhost -ErrorAction Stop
+      if ($controller.IsReadOnly -or -not $controller.IsGlobalCatalog) {
+        throw 'A writable global catalog is required as the surviving DC.'
+      }
+      $controller
+    }
+    if ($survivor.Domain -ne $DomainName -or $precheck.Domain -ne $DomainName -or
+      $precheck.Holders.Count -ne 5 -or $precheck.Holders.Values -contains $null -or
+      $precheck.Holders.Values -contains '') {
+      throw 'Cannot confirm the domain and all five operation master owners.'
+    }
+  }
+  catch {
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+    throw
+  }
+
+  if ($precheck.ComputerName -eq $survivor.Name) {
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Failed' -Detail 'The demotion target is the same server as -Server.'
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "The demotion target $DemoteOldController is the new DC itself. Pass the hostname of the OLD controller."
   }
@@ -1277,31 +1437,52 @@ function Invoke-DemotePhase {
     }
   }
   if ($holdsRoles) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Failed' -Detail 'The old controller still holds FSMO roles.'
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "$DemoteOldController still holds FSMO roles. Run the FSMO phase first (-TransferFsmoRoles), then re-run the Demote phase."
   }
 
   if (-not $PSCmdlet.ShouldProcess($DemoteOldController, 'Demote (uninstall AD DS) and reboot')) {
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Skipped' -Detail 'WhatIf - demotion skipped.'
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
+  if (-not $LocalAdminPassword -or -not $LocalAdminPassword.Length) {
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+    throw 'Supply -DemotedAdministratorPassword for the demoted server.'
+  }
   $demoteScript = {
+    param(
+      [pscredential]
+      $DomainCredential,
+
+      [securestring]
+      $LocalPassword
+    )
+
     $ConfirmPreference = 'None'
     $ErrorActionPreference = 'Stop'
     Import-Module ADDSDeployment -ErrorAction Stop
-    Uninstall-ADDSDomainController -RemoveApplicationPartitions:$false -NoRebootOnCompletion:$true -Confirm:$false -Force
+    $previousBoot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks
+    $null = Uninstall-ADDSDomainController -Credential $DomainCredential -LocalAdministratorPassword $LocalPassword -NoRebootOnCompletion:$true -Confirm:$false -Force
+
+    # AD DS can reject new WinRM requests until the role change is finalized.
+    # Schedule the restart here while the original command still has its token.
+    & (Join-Path $env:SystemRoot 'System32\shutdown.exe') /r /t 20 /f
+    if ($LASTEXITCODE -ne 0) {
+      throw "AD DS completed but Windows could not schedule the restart (exit $LASTEXITCODE)."
+    }
+    $previousBoot
   }
 
   $demoteJob = $null
   try {
-    $demoteJob = Invoke-Command -Session $session -ScriptBlock $demoteScript -AsJob -ErrorAction Stop
+    $demoteJob = Invoke-Command -Session $session -ScriptBlock $demoteScript -ArgumentList $Credential, $LocalAdminPassword -AsJob -ErrorAction Stop
   }
   catch {
     $message = Get-RedactedError $_
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Failed' -Detail $message
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $message
   }
@@ -1323,53 +1504,28 @@ function Invoke-DemotePhase {
   Write-Progress -Activity 'Demoting old domain controller' -Completed
 
   if ($demoteTimedOut) {
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Job -Job $demoteJob -Force -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Unknown' -Detail "Demotion did not complete within the $OperationTimeoutMinutes minute watchdog - state unknown."
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText "The demotion did not report back within $OperationTimeoutMinutes minutes. Detect state and re-run with -Phase Demote."
   }
 
   try {
-    $null = Receive-Job -Job $demoteJob -ErrorAction Stop
+    $previousBoot = Receive-Job -Job $demoteJob -ErrorAction Stop
   }
   catch {
     $message = Get-RedactedError $_
     Remove-Job -Job $demoteJob -Force -ErrorAction SilentlyContinue
-    Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Failed' -Detail $message
     return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics -ErrorText $message
   }
   Remove-Job -Job $demoteJob -Force -ErrorAction SilentlyContinue
-  Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+  Remove-PSSession -Session $session -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
   Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Completed' -Detail 'Demotion completed; reboot of the old controller is required.'
 
-  # Controlled reboot of the OLD controller.
-  $rebootStartedAt = Get-Date
-  $rebootDeadline = $rebootStartedAt.AddSeconds(900)
-  $winrmBack = $false
   try {
-    Restart-Computer -ComputerName $DemoteOldController -Credential $Credential -Force -ErrorAction Stop
-    while (-not $winrmBack -and (Get-Date) -lt $rebootDeadline) {
-      try {
-        $null = Invoke-Command -ComputerName $DemoteOldController -Credential $Credential -ScriptBlock { $true } -ErrorAction Stop
-        $winrmBack = $true
-      }
-      catch {
-        $winrmBack = $false
-      }
-      $elapsedTime = (Get-Date) - $rebootStartedAt
-      $elapsedSeconds = [int]$elapsedTime.TotalSeconds
-      $rebootPct = [int][math]::Min(($elapsedSeconds / 900) * 100, 100)
-      Write-Progress -Activity 'Rebooting old domain controller' -Status "waiting for WinRM ($elapsedSeconds s / 900 s)" -PercentComplete $rebootPct
-      if (-not $winrmBack) {
-        Start-Sleep -Seconds 5
-      }
-    }
-    Write-Progress -Activity 'Rebooting old domain controller' -Completed
-
-    if (-not $winrmBack) {
-      throw 'WinRM did not come back within 900 seconds after the old controller reboot.'
-    }
+    Wait-ReplicaRestart -ComputerName $DemoteOldController -AfterCredential $Credential -Previous $previousBoot
     Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'WinRM' -Action 'Reboot' -Status 'Completed' -Detail 'WinRM confirmed back after reboot.'
   }
   catch {
@@ -1385,19 +1541,19 @@ function Invoke-DemotePhase {
   try {
     $dcListScript = {
       param($oldName)
-      $dcs = @(Get-ADDomainController -Filter * -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+      $dcs = @(Get-ADDomainController -Filter * -Server localhost -ErrorAction Stop | Select-Object -ExpandProperty Name)
       [pscustomobject]@{
         Dcs     = $dcs
-        OldGone = ($dcs -notcontains $oldName)
+        OldGone = ($dcs -contains $env:COMPUTERNAME -and $dcs -notcontains $oldName)
       }
     }
-    $dcCheck = Invoke-Command -Session $verifySession -ScriptBlock $dcListScript -ArgumentList $DemoteOldController -ErrorAction Stop
-    Remove-PSSession -Session $verifySession -ErrorAction SilentlyContinue
+    $dcCheck = Invoke-Command -Session $verifySession -ScriptBlock $dcListScript -ArgumentList $precheck.ComputerName -ErrorAction Stop
+    Remove-PSSession -Session $verifySession -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
   }
   catch {
-    Remove-PSSession -Session $verifySession -ErrorAction SilentlyContinue
-    Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Warn' -Detail "Post-demotion verification failed: $(Get-RedactedError $_)"
-    return Write-PhaseEnvelope -PhaseName 'demote' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
+    Remove-PSSession -Session $verifySession -WhatIf:$false -Confirm:$false -ErrorAction SilentlyContinue
+    Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status 'Failed' -Detail "Post-demotion verification failed: $(Get-RedactedError $_)"
+    return Write-PhaseEnvelope -PhaseName 'demote' -Success $false -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
 
   Add-OperationResult -Results $diagnostics -Target $DemoteOldController -Source 'ADDS' -Action 'Demote' -Status $(if ($dcCheck.OldGone) { 'Completed' } else { 'Warn' }) -Detail $(if ($dcCheck.OldGone) { "Removed from the domain controller list; remaining DCs: $($dcCheck.Dcs -join ', ')" } else { 'Still present in the domain controller list - investigate.' })
@@ -1413,6 +1569,87 @@ function Invoke-DemotePhase {
 # Transition: controlled reboot (new DC)
 # ---------------------------------------------------------------------------
 
+function Restart-ReplicaServer {
+  [CmdletBinding(SupportsShouldProcess = $true)]
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]
+    $ComputerName,
+
+    [Parameter(Mandatory = $true)]
+    [pscredential]
+    $BeforeCredential,
+
+    [Parameter(Mandatory = $true)]
+    [pscredential]
+    $AfterCredential
+  )
+
+  if (-not $PSCmdlet.ShouldProcess($ComputerName, 'Restart Windows and verify a new boot')) {
+    return
+  }
+
+  $previous = Invoke-Command -ComputerName $ComputerName -Credential $BeforeCredential -ErrorAction Stop -ScriptBlock {
+    $time = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks
+    & (Join-Path $env:SystemRoot 'System32\shutdown.exe') /r /t 5 /f
+    if ($LASTEXITCODE -ne 0) {
+      throw "Windows could not schedule the restart (exit $LASTEXITCODE)."
+    }
+    $time
+  }
+  Wait-ReplicaRestart -ComputerName $ComputerName -AfterCredential $AfterCredential -Previous $previous
+}
+
+function Wait-ReplicaRestart {
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]
+    $ComputerName,
+
+    [Parameter(Mandatory = $true)]
+    [pscredential]
+    $AfterCredential,
+
+    [Parameter(Mandatory = $true)]
+    [long]
+    $Previous
+  )
+
+  if (-not $Previous) {
+    throw 'Missing boot time before the requested restart.'
+  }
+
+  # Give Windows time to leave the previous role before trying the new identity.
+  $deadline = (Get-Date).AddMinutes(15)
+  $authFailures = 0
+  Start-Sleep -Seconds 30
+  do {
+    Start-Sleep -Seconds 10
+    try {
+      $current = Invoke-Command -ComputerName $ComputerName -Credential $AfterCredential -ErrorAction Stop -ScriptBlock {
+        (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().Ticks
+      }
+      if ($current -and $current -ne $previous) {
+        return
+      }
+    }
+    catch {
+      if ($_.Exception.Message -match 'Access is denied|logon failure|password is incorrect') {
+        $authFailures++
+        if ($authFailures -ge 2) {
+          throw
+        }
+
+        # A starting DC can accept WinRM before it can validate domain logons.
+        Start-Sleep -Seconds 45
+      }
+    }
+  } while ((Get-Date) -lt $deadline)
+
+  throw "No new Windows boot confirmed over WinRM on $ComputerName within 15 minutes."
+}
+
 function Invoke-RebootTarget {
   <#
     Restarts the target and blocks until WinRM is confirmed back (authenticated
@@ -1422,7 +1659,11 @@ function Invoke-RebootTarget {
   [CmdletBinding(SupportsShouldProcess = $true)]
   param(
     [Parameter(Mandatory = $true)]
-    [pscredential]$RebootCredential
+    [pscredential]
+    $RebootCredential,
+
+    [pscredential]
+    $BeforeCredential = $RebootCredential
   )
 
   $startedAt = (Get-Date).ToUniversalTime().ToString('o')
@@ -1435,32 +1676,7 @@ function Invoke-RebootTarget {
 
   try {
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Reboot' -Status 'Completed' -Detail 'Restarting target and waiting for WinRM (up to 15 minutes).'
-    Restart-Computer -ComputerName $Server -Credential $RebootCredential -Force -ErrorAction Stop
-
-    $rebootStartedAt = Get-Date
-    $rebootDeadline = $rebootStartedAt.AddSeconds(900)
-    $winrmBack = $false
-    while (-not $winrmBack -and (Get-Date) -lt $rebootDeadline) {
-      try {
-        $null = Invoke-Command -ComputerName $Server -Credential $RebootCredential -ScriptBlock { $true } -ErrorAction Stop
-        $winrmBack = $true
-      }
-      catch {
-        $winrmBack = $false
-      }
-      $elapsedTime = (Get-Date) - $rebootStartedAt
-      $elapsedSeconds = [int]$elapsedTime.TotalSeconds
-      $rebootPct = [int][math]::Min(($elapsedSeconds / 900) * 100, 100)
-      Write-Progress -Activity 'Rebooting target' -Status "waiting for WinRM ($elapsedSeconds s / 900 s)" -PercentComplete $rebootPct
-      if (-not $winrmBack) {
-        Start-Sleep -Seconds 5
-      }
-    }
-    Write-Progress -Activity 'Rebooting target' -Completed
-
-    if (-not $winrmBack) {
-      throw 'WinRM did not come back within 900 seconds after the reboot.'
-    }
+    Restart-ReplicaServer -ComputerName $Server -BeforeCredential $BeforeCredential -AfterCredential $RebootCredential -Confirm:$false
     Add-OperationResult -Results $diagnostics -Target $Server -Source 'WinRM' -Action 'Reboot' -Status 'Completed' -Detail 'WinRM confirmed back after reboot.'
     Write-PhaseEnvelope -PhaseName 'reboot' -Success $true -StartedAt $startedAt -CompletedAt (Get-Date).ToUniversalTime().ToString('o') -Diagnostics $diagnostics
   }
@@ -1477,7 +1693,7 @@ function Invoke-RebootTarget {
 $allPhases = @('Validate', 'Join', 'Promote', 'Verify', 'FSMO', 'Demote')
 
 if ($Phase) {
-  $startIndex = [array]::IndexOf($allPhases, $Phase)
+  $startIndex = [array]::IndexOf($allPhases, @($allPhases -eq $Phase)[0])
   $baseRun = if ($Finish) { $allPhases[$startIndex..($allPhases.Length - 1)] } else { @($Phase) }
 }
 else {
@@ -1494,7 +1710,9 @@ $phasesToRun = @($baseRun | Where-Object {
     else { $true }
   })
 
-Write-Log -Message "Target: $Server | Domain: $DomainName | Phases: $($phasesToRun -join ', ')" -Color Cyan
+if (-not $PassThru) {
+  Write-Log -Message "Target: $Server | Domain: $DomainName | Phases: $($phasesToRun -join ', ')" -Color Cyan
+}
 
 $overallSuccess = $true
 $abort = $false
@@ -1513,7 +1731,7 @@ foreach ($phaseName in $phasesToRun) {
       'Join' {
         $envelope = Invoke-JoinPhase
         if ($envelope.success -and $envelope.rebootRequired) {
-          $rebootEnvelope = Invoke-RebootTarget -RebootCredential $Credential
+          $rebootEnvelope = Invoke-RebootTarget -RebootCredential $Credential -BeforeCredential $LocalCredential
           $rebootEnvelope | Write-Output
           if (-not $rebootEnvelope.success) {
             $overallSuccess = $false
@@ -1523,14 +1741,6 @@ foreach ($phaseName in $phasesToRun) {
       }
       'Promote' {
         $envelope = Invoke-PromotePhase
-        if ($envelope.success -and $envelope.rebootRequired) {
-          $rebootEnvelope = Invoke-RebootTarget -RebootCredential $Credential
-          $rebootEnvelope | Write-Output
-          if (-not $rebootEnvelope.success) {
-            $overallSuccess = $false
-            $abort = $true
-          }
-        }
       }
       'Verify' {
         $envelope = Invoke-VerifyPhase
@@ -1539,7 +1749,7 @@ foreach ($phaseName in $phasesToRun) {
         $envelope = Invoke-FsmoPhase
       }
       'Demote' {
-        $envelope = Invoke-DemotePhase
+        $envelope = Invoke-DemotePhase -LocalAdminPassword $DemotedAdministratorPassword
       }
     }
   }
@@ -1556,13 +1766,18 @@ foreach ($phaseName in $phasesToRun) {
 
   if ($envelope -and -not $envelope.success) {
     $overallSuccess = $false
+    $abort = $true
   }
 }
 
 if ($overallSuccess) {
-  Write-Log -Message 'All requested phases completed successfully.' -Color Green
+  if (-not $PassThru) {
+    Write-Log -Message 'All requested phases completed successfully.' -Color Green
+  }
   exit 0
 }
 
-Write-Log -Message 'One or more phases failed - see the envelopes above.' -Color Red
+if (-not $PassThru) {
+  Write-Log -Message 'One or more phases failed - see the envelopes above.' -Color Red
+}
 exit 1

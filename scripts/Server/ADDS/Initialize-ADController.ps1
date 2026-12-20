@@ -346,20 +346,28 @@ function Test-TargetPendingReboot {
   $pendingScript = {
     $indicators = @()
 
-    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
-      $indicators += 'CBS RebootPending'
+    $cbs = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+    foreach ($key in 'RebootPending', 'RebootInProgress', 'PackagesPending') {
+      if (Test-Path -LiteralPath "$cbs\$key" -ErrorAction Stop) {
+        $indicators += "CBS $key"
+      }
     }
-    $cbs = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing' -ErrorAction SilentlyContinue
-    if ($cbs -and (($cbs.PSObject.Properties.Name -contains 'RebootInProgress') -or ($cbs.PSObject.Properties.Name -contains 'PackagesPending'))) {
-      $indicators += 'CBS servicing state'
-    }
+
     $sessionManagerPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'
-    if (Test-Path -LiteralPath (Join-Path -Path $sessionManagerPath -ChildPath 'PendingFileRenameOperations')) {
-      $indicators += 'PendingFileRenameOperations'
+    $manager = Get-ItemProperty -LiteralPath $sessionManagerPath -ErrorAction Stop
+    foreach ($name in 'PendingFileRenameOperations', 'PendingFileRenameOperations2') {
+      $property = $manager.PSObject.Properties[$name]
+      if ($property -and ($property.Value -join '').Trim()) {
+        $indicators += $name
+      }
     }
-    if (Test-Path -LiteralPath (Join-Path -Path $sessionManagerPath -ChildPath 'PendingFileRenameOperations2')) {
-      $indicators += 'PendingFileRenameOperations2'
+
+    $update = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update'
+    if ((Test-Path -LiteralPath "$update\RebootRequired" -ErrorAction Stop) -or
+      (Test-Path -LiteralPath "$update\PostRebootReporting" -ErrorAction Stop)) {
+      $indicators += 'Windows Update'
     }
+
     $runOnce = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -ErrorAction SilentlyContinue
     if ($runOnce -and ($runOnce.PSObject.Properties.Name -contains 'DVDRebootSignal')) {
       $indicators += 'DVDRebootSignal'
@@ -368,10 +376,7 @@ function Test-TargetPendingReboot {
     if ($netlogon -and (($netlogon.PSObject.Properties.Name -contains 'JoinDomain') -or ($netlogon.PSObject.Properties.Name -contains 'AvoidSpnSet'))) {
       $indicators += 'Netlogon join'
     }
-    $autoUpdate = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update' -ErrorAction SilentlyContinue
-    if ($autoUpdate -and (($autoUpdate.PSObject.Properties.Name -contains 'RebootRequired') -or ($autoUpdate.PSObject.Properties.Name -contains 'PostRebootReporting'))) {
-      $indicators += 'Windows Update'
-    }
+
     try {
       $ccm = Get-CimInstance -Namespace 'root\ccm\clientsdk' -ClassName CCM_ClientUtilities -ErrorAction SilentlyContinue
       if ($ccm -and [bool]($ccm.DetermineIfRebootPending()).RebootPending) {
@@ -400,6 +405,9 @@ function Test-TargetPendingReboot {
 
   try {
     $result = Invoke-Command -Session $Session -ScriptBlock $pendingScript -ErrorAction Stop
+    if ($result.PendingReboot -isnot [bool]) {
+      throw 'The target returned no reboot status.'
+    }
   }
   catch {
     if ($null -ne $Diagnostics) {
@@ -1031,8 +1039,19 @@ function Invoke-VerifyPhase {
 
     $forestMode = $null
     $domainMode = $null
-    $sysvol = Test-Path -LiteralPath '\\localhost\SYSVOL'
-    $netlogon = Test-Path -LiteralPath '\\localhost\NETLOGON'
+    $sysvol = $false
+    $netlogon = $false
+    foreach ($name in 'SYSVOL', 'NETLOGON') {
+      $share = Get-SmbShare -Name $name -ErrorAction SilentlyContinue
+      if ($share -and (Test-Path -LiteralPath $share.Path -PathType Container -ErrorAction Stop)) {
+        if ($name -eq 'SYSVOL') {
+          $sysvol = $true
+        }
+        else {
+          $netlogon = $true
+        }
+      }
+    }
     $adOk = $false
     try {
       $domain = Get-ADDomain -Server localhost -ErrorAction Stop

@@ -533,6 +533,7 @@ Describe 'Exchange setup profiles' {
       Mock Test-Path { $LiteralPath -eq 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending' } -ParameterFilter {
         $LiteralPath -like 'HKLM:*'
       }
+      Mock Get-ItemProperty { [pscustomobject]@{} } -ParameterFilter { $LiteralPath -like 'HKLM:*' }
       Mock Get-ItemProperty {} -ParameterFilter { $Path -like 'HKLM:*' }
       Mock Get-CimInstance {}
 

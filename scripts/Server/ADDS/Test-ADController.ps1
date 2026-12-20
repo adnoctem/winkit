@@ -7,6 +7,8 @@
 .DESCRIPTION
   Checks services, domain and forest levels, FSMO owners, replication failures,
   local SYSVOL and NETLOGON shares, time, dcdiag and the last 24 hours of errors.
+  Replication uses the local DC's inbound metadata and failure records. Run
+  dcdiag /test:Replications locally for its additional cross-server checks.
   DNS diagnostics check local registration. Unrecognized diagnostic output and
   unavailable event logs produce warnings. Failed checks return exit code 1.
 .PARAMETER Server
@@ -99,14 +101,33 @@ function Get-DirectoryFinding {
     }
   }
 
-  if ($Directory.ReplicationError) {
-    Get-HealthFinding Replication Failures Warn $Directory.ReplicationError
-  }
-  elseif ($Directory.Failures) {
+  if ($Directory.Failures) {
     Get-HealthFinding Replication Failures Fail ($Directory.Failures -join ', ')
   }
-  else {
+  elseif (-not $Directory.ReplicationError) {
     Get-HealthFinding Replication Failures Pass 'No current replication failures reported.'
+  }
+
+  if ($Directory.RecoveredLinks) {
+    Get-HealthFinding Replication History Warn ($Directory.RecoveredLinks -join ', ')
+  }
+
+  if ($Directory.ReplicationError) {
+    Get-HealthFinding Replication Query Fail $Directory.ReplicationError
+  }
+  elseif ($Directory.ExpectsInbound) {
+    if (-not $Directory.Inbound -or $Directory.Inbound.Partition -notcontains $Directory.DomainPartition) {
+      Get-HealthFinding Replication Inbound Fail 'No inbound domain replication partner. Check topology convergence.'
+    }
+    foreach ($link in $Directory.Inbound) {
+      if (-not $link.LastReplicationSuccess -or $null -eq $link.LastReplicationResult -or
+        $link.LastReplicationResult -ne 0 -or $link.ConsecutiveReplicationFailures -gt 0) {
+        Get-HealthFinding Replication Inbound Fail "$($link.Partition) partner $($link.Partner), last result $($link.LastReplicationResult), consecutive failures $($link.ConsecutiveReplicationFailures)."
+      }
+      else {
+        Get-HealthFinding Replication Inbound Pass "$($link.Partition) partner $($link.Partner), last success $($link.LastReplicationSuccess)."
+      }
+    }
   }
 }
 
@@ -166,7 +187,6 @@ $probe = {
     'SysVolCheck'
     'KccEvent'
     'NetLogons'
-    'Replications'
     'DNS'
   )
   $readDirectory = {
@@ -184,7 +204,11 @@ $probe = {
       $data.Forest = $forest.Name
       $data.ForestMode = [string]$forest.ForestMode
       $data.Domains = @($forest.Domains).Count
-      $data.Controllers = @(Get-ADDomainController -Filter * -Server localhost -ErrorAction Stop).Count
+      $controllers = @(Get-ADDomainController -Filter * -Server localhost -ErrorAction Stop)
+      $data.Controllers = $controllers.Count
+      $data.ExpectsInbound = @($controllers | Where-Object {
+          $_.Name -ne $env:COMPUTERNAME -and -not $_.IsReadOnly
+        }).Count -gt 0
       $data.SchemaMaster = $forest.SchemaMaster
       $data.DomainNamingMaster = $forest.DomainNamingMaster
       $data.PDCEmulator = $domain.PDCEmulator
@@ -196,8 +220,19 @@ $probe = {
     }
 
     try {
-      $data.Failures = @(Get-ADReplicationFailure -Target $env:COMPUTERNAME -Scope Server -ErrorAction Stop |
+      # dcdiag's Replications test can require a second network hop under WinRM.
+      # Query local state without delegating the caller's credentials to a peer.
+      $records = @(Get-ADReplicationFailure -Target $env:COMPUTERNAME -Scope Server -ErrorAction Stop)
+      $data.Failures = @($records | Where-Object { $_.FailureCount -ne 0 } |
           ForEach-Object { "$($_.Partner) (error $($_.LastError))" })
+      $data.RecoveredLinks = @($records | Where-Object { $_.FailureCount -eq 0 } |
+          ForEach-Object { "$($_.Partner) (previous error $($_.LastError), failure count now zero)" })
+      if ($data.ExpectsInbound) {
+        $data.DomainPartition = $domain.DistinguishedName
+        $data.Inbound = @(Get-ADReplicationPartnerMetadata -Target $env:COMPUTERNAME -PartnerType Inbound `
+            -Partition * -ErrorAction Stop |
+            Select-Object Partition, Partner, LastReplicationSuccess, LastReplicationResult, ConsecutiveReplicationFailures)
+      }
     }
     catch {
       $data.ReplicationError = $_.Exception.Message
