@@ -1,3 +1,26 @@
+## [3.6.0](https://github.com/adnoctem/winkit/compare/v3.5.6...v3.6.0) (2026-12-20)
+
+### Features
+
+* **scripts:** expand AD and Exchange health checks ([6d9ec8b](https://github.com/adnoctem/winkit/commit/6d9ec8b066727bcd381bf5c7a3b47592fc84829c))
+* **scripts:** select and verify 2016 levels for new AD forests ([d8621b8](https://github.com/adnoctem/winkit/commit/d8621b8ec2d5ce0b93231b53b840d445e390fa48))
+* **scripts:** separate SE CU1 staging from local mailbox setup ([c9084fe](https://github.com/adnoctem/winkit/commit/c9084fee6d018c6adac7769e055c43d2847bb591))
+
+### Bug Fixes
+
+* **config:** pin winkit to Substrate 0.5.4 ([de4b5b6](https://github.com/adnoctem/winkit/commit/de4b5b6acde76d3724d56cce31d2a34a1acecff1))
+* **scripts:** check for a pending reboot before Exchange preparation ([3de5183](https://github.com/adnoctem/winkit/commit/3de518312ff8048b7d03f2ee04033f8715aefb2a))
+* **scripts:** handle missing Exchange organization names after remoting ([b2514c7](https://github.com/adnoctem/winkit/commit/b2514c7fa5f4276f64d40360feca67afdfbc2afd))
+* **scripts:** isolate Exchange setup output from the remote job ([5739ed0](https://github.com/adnoctem/winkit/commit/5739ed00814b8a4451e0eb973d6d2809b9759405))
+* **scripts:** reject unsupported Exchange forest levels in preflight ([a44e914](https://github.com/adnoctem/winkit/commit/a44e914207b1ff48a55f29efbdc43fbd41e6dc71))
+* **scripts:** run Exchange preparation with directory access ([2a9034f](https://github.com/adnoctem/winkit/commit/2a9034fa21525e41bf8a7562eb0a7c6edb3b4948))
+* **scripts:** stabilize unattended Exchange SE CU1 setup ([776d587](https://github.com/adnoctem/winkit/commit/776d587322f142d26d03a5aa1a9dba346315d812))
+* **scripts:** support Exchange Server SE CU1 provisioning ([bd05cec](https://github.com/adnoctem/winkit/commit/bd05cecd9d4dca3878df7927cc6690aa365abdf3))
+* **scripts:** validate directory reports and offline join provisioning ([61fc8af](https://github.com/adnoctem/winkit/commit/61fc8afd9693f5009ff3dfc4b7daa1b220db1af1))
+* **scripts:** verify Exchange preparation domains against AD partitions ([9326a85](https://github.com/adnoctem/winkit/commit/9326a85baa37f319e2b96581d2e392527e902619))
+* **scripts:** verify Mailbox state through the Exchange endpoint ([379e918](https://github.com/adnoctem/winkit/commit/379e918c35eb7f080384e92cc382ac7a0efcaffc))
+* **scripts:** verify replica transitions and server restart readiness ([1f78db0](https://github.com/adnoctem/winkit/commit/1f78db03af31301008addbc8a41e956e9888aa26))
+
 ## [3.5.6](https://github.com/adnoctem/winkit/compare/v3.5.5...v3.5.6) (2026-12-13)
 
 ### Bug Fixes
