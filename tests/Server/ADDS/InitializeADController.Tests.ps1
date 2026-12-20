@@ -31,7 +31,7 @@ Describe 'Initialize-ADController phase sequencing' {
 
 Describe 'DC reboot over WinRM' {
   BeforeAll {
-    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3
+    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.4
     $path = Join-Path $PSScriptRoot '../../../scripts/Server/ADDS/Initialize-ADController.ps1'
     $tokens = $null
     $errors = $null

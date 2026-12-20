@@ -3,7 +3,7 @@
 
 Describe 'Exchange setup profiles' {
   BeforeAll {
-    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3
+    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.4
     $entryPoint = Join-Path $PSScriptRoot '../../../scripts/Server/Exchange/Initialize-ExchangeServer.ps1'
     $tokens = $null
     $errors = $null

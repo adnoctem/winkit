@@ -3,7 +3,7 @@
 
 Describe 'Replica DC orchestration' {
   BeforeAll {
-    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3
+    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.4
     $path = Join-Path $PSScriptRoot '../../../scripts/Server/ADDS/Add-ADController.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null)
     foreach ($definition in $ast.EndBlock.Statements) {

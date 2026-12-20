@@ -3,7 +3,7 @@
 
 Describe 'Server health checks' {
   BeforeAll {
-    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3
+    Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.4
     $root = Join-Path $PSScriptRoot '../../scripts/Server'
     . (Join-Path $root 'lib/ServerHealth.ps1')
     $script:adPath = Join-Path $root 'ADDS/Test-ADController.ps1'

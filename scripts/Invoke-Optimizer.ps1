@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.3' }
+#Requires -Modules @{ ModuleName = 'AdNoctem.Substrate.PowerShell'; RequiredVersion = '0.5.4' }
 
 <#
 .SYNOPSIS
@@ -87,7 +87,7 @@ param (
   $Elevated
 )
 
-Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
+Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.4 -Force
 
 if ($env:WINKIT_LAUNCHER -in @('optimizer', 'server-optimizer')) {
   $logPath = Join-Path $env:LOCALAPPDATA "winkit\logs\$($env:WINKIT_LAUNCHER).log"
