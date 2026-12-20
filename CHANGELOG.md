@@ -1,3 +1,9 @@
+## [3.6.1](https://github.com/adnoctem/winkit/compare/v3.6.0...v3.6.1) (2026-12-20)
+
+### Bug Fixes
+
+* **scripts:** handle omitted SMTP recipients and validate previews ([d236f99](https://github.com/adnoctem/winkit/commit/d236f995f572d1477e9816cd27ae1d428f2d450d))
+
 ## [3.6.0](https://github.com/adnoctem/winkit/compare/v3.5.6...v3.6.0) (2026-12-20)
 
 ### Features
