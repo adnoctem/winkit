@@ -540,8 +540,9 @@ Describe 'New-ADAccountMap' {
 
     $result = @($zeta, $alpha) | New-ADAccountMap -AllowedDomain $script:AllowedDomain
 
-    $result.Map.Keys[0] | Should -Be 'Alpha'
-    $result.Map.Keys[1] | Should -Be 'Zeta'
+    $keys = @($result.Map.Keys)
+    $keys[0] | Should -Be 'Alpha'
+    $keys[1] | Should -Be 'Zeta'
   }
 }
 

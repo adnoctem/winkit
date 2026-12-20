@@ -34,6 +34,12 @@
 .PARAMETER OutputPath
   Optional CSV file to write the report to.
 
+.PARAMETER DryRun
+  Run the query without writing a report file.
+
+.PARAMETER PassThru
+  Return report rows without progress messages.
+
 .EXAMPLE
   PS> ./Get-ADGroupAudit.ps1
   Audits the default privileged groups.
@@ -47,6 +53,8 @@
 .NOTES
   Author: MVProwess <info@mvprowess.com>
   License: MIT
+  Server Core: Supported when the required directory tools are available.
+  SYSTEM account: Requires directory read access.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -61,17 +69,29 @@ param (
 
   [Parameter(Mandatory = $false)]
   [string]
-  $OutputPath
+  $OutputPath,
+
+  [switch]
+  $DryRun,
+
+  [switch]
+  $PassThru
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
+
+if ($DryRun) {
+  $WhatIfPreference = $true
+}
 
 $commonParams = @{}
 if ($Server) {
   $commonParams.Server = $Server
 }
 
-Write-Log -Message 'Enumerating domain controllers...' -Color Cyan
+if (-not $PassThru) {
+  Write-Log -Message 'Enumerating domain controllers...' -Color Cyan
+}
 try {
   $domainControllers = @(Get-ADDomainController -Filter * @commonParams -ErrorAction Stop)
 }
@@ -87,9 +107,12 @@ if ($domainControllers.Count -eq 0) {
 
 $report = @()
 $failedGroups = 0
+$failedQueries = 0
 
 foreach ($groupName in $Group) {
-  Write-Log -Message "Auditing group: $groupName" -Color Cyan
+  if (-not $PassThru) {
+    Write-Log -Message "Auditing group: $groupName" -Color Cyan
+  }
 
   $members = @()
   try {
@@ -108,6 +131,7 @@ foreach ($groupName in $Group) {
 
   foreach ($member in $members) {
     $maxTicks = [long]0
+    $missing = @()
     foreach ($dc in $domainControllers) {
       try {
         $dcUser = Get-ADUser -Identity $member.DistinguishedName -Properties LastLogon -Server $dc.Name -ErrorAction Stop
@@ -117,6 +141,8 @@ foreach ($groupName in $Group) {
         }
       }
       catch {
+        $failedQueries++
+        $missing += $dc.Name
         Write-Log -Message "  Could not query LastLogon for $($member.Name) on $($dc.Name): $($_.Exception.Message)" -Color Gray
       }
     }
@@ -136,6 +162,7 @@ foreach ($groupName in $Group) {
       Name               = $member.Name
       LastLogon          = $lastLogon
       DaysSinceLastLogon = $daysSince
+      MissingControllers = $missing -join ','
     }
   }
 }
@@ -149,14 +176,15 @@ if ($report.Count -eq 0) {
 
 $report | Write-Output
 
-if ($OutputPath) {
-  $report | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding UTF8
+if ($OutputPath -and $PSCmdlet.ShouldProcess($OutputPath, 'Write report')) {
+  $report | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
   Write-Log -Message "Report written to $OutputPath" -Color Gray
 }
 
 Write-Log -Message "$($report.Count) member record(s) across $($Group.Count) group(s)." -Color Yellow
 
-if ($failedGroups -gt 0) {
+if ($failedGroups -gt 0 -or $failedQueries -gt 0) {
+  Write-Log -Message "Incomplete audit. Failed groups $failedGroups, failed logon queries $failedQueries." -Color Red
   exit 1
 }
 exit 0

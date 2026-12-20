@@ -31,6 +31,12 @@
 .PARAMETER OutputPath
   Optional CSV file to write the report to.
 
+.PARAMETER DryRun
+  Run the query without writing a report file.
+
+.PARAMETER PassThru
+  Return report rows without progress messages.
+
 .EXAMPLE
   PS> ./Get-ADExpiringAccount.ps1
   Lists users whose account expires within 30 days.
@@ -44,6 +50,8 @@
 .NOTES
   Author: MVProwess <info@mvprowess.com>
   License: MIT
+  Server Core: Supported when the required directory tools are available.
+  SYSTEM account: Requires directory read access.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -59,12 +67,24 @@ param (
 
   [Parameter(Mandatory = $false)]
   [string]
-  $OutputPath
+  $OutputPath,
+
+  [switch]
+  $DryRun,
+
+  [switch]
+  $PassThru
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
 
-Write-Log -Message "Querying accounts expiring within $DaysUntilExpiry day(s)..." -Color Cyan
+if ($DryRun) {
+  $WhatIfPreference = $true
+}
+
+if (-not $PassThru) {
+  Write-Log -Message "Querying accounts expiring within $DaysUntilExpiry day(s)..." -Color Cyan
+}
 
 $searchParams = @{
   AccountExpiring = $true
@@ -107,8 +127,8 @@ if ($report.Count -eq 0) {
 
 $report | Write-Output
 
-if ($OutputPath) {
-  $report | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding UTF8
+if ($OutputPath -and $PSCmdlet.ShouldProcess($OutputPath, 'Write report')) {
+  $report | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
   Write-Log -Message "Report written to $OutputPath" -Color Gray
 }
 

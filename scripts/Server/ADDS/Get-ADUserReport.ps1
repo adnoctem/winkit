@@ -35,6 +35,12 @@
 .PARAMETER OutputPath
   Optional JSON file to write the report to.
 
+.PARAMETER DryRun
+  Run the query without writing a report file.
+
+.PARAMETER PassThru
+  Return report rows without progress messages.
+
 .EXAMPLE
   PS> ./Get-ADUserReport.ps1 -Identity jdoe
   Reports all covered attributes for jdoe.
@@ -48,6 +54,8 @@
 .NOTES
   Author: MVProwess <info@mvprowess.com>
   License: MIT
+  Server Core: Supported when the required directory tools are available.
+  SYSTEM account: Requires directory read access.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -71,10 +79,20 @@ param (
 
   [Parameter(Mandatory = $false)]
   [string]
-  $OutputPath
+  $OutputPath,
+
+  [switch]
+  $DryRun,
+
+  [switch]
+  $PassThru
 )
 
 Import-Module AdNoctem.Substrate.PowerShell -RequiredVersion 0.5.3 -Force
+
+if ($DryRun) {
+  $WhatIfPreference = $true
+}
 
 function Convert-ADSLargeInteger {
   <#
@@ -255,9 +273,11 @@ try {
 
   $report | Write-Output
 
-  if ($OutputPath) {
-    $report | ConvertTo-FormattedJson -Depth 6 | Set-Content -LiteralPath $OutputPath -Encoding UTF8
-    Write-Log -Message "Report written to $OutputPath" -Color Gray
+  if ($OutputPath -and $PSCmdlet.ShouldProcess($OutputPath, 'Write report')) {
+    $report | ConvertTo-FormattedJson -Depth 6 | Set-Content -LiteralPath $OutputPath -Encoding UTF8 -ErrorAction Stop
+    if (-not $PassThru) {
+      Write-Log -Message "Report written to $OutputPath" -Color Gray
+    }
   }
 }
 catch {
