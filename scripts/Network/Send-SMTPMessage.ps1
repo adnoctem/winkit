@@ -7,9 +7,8 @@
 
 .DESCRIPTION
   Sends an email through the System.Net.Mail.SmtpClient directly, without
-  relying on the deprecated Send-MailMessage cmdlet (which does not exist in
-  PowerShell 7). Works identically under Windows PowerShell 5.1 and PowerShell
-  7, needs no elevation, and takes no module dependencies.
+  relying on the deprecated Send-MailMessage cmdlet. Supports Windows PowerShell 5.1
+  and PowerShell 7 without elevation. Substrate provides logging and results.
 
   Intended use cases include wiring the JSONL result envelopes produced by the
   other winkit scripts (e.g. Test-ADController, Initialize-ADController) into
@@ -90,11 +89,8 @@
   Author: MVProwess <info@mvprowess.com>
   License: MIT
 
-  Why not Send-MailMessage? Microsoft deprecated it (it is absent from
-  PowerShell 7). This script uses System.Net.Mail.SmtpClient directly, which
-  is available in both 5.1 and 7. MailKit is a viable modern alternative when
-  advanced SMTP features are needed; it was not chosen here to keep the script
-  dependency-free.
+  Server Core: Supported.
+  SYSTEM account: Requires relay access and read permission for attachments.
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -172,103 +168,88 @@ if ($DryRun) {
 
 $_results = New-Object System.Collections.ArrayList
 
-# ---- Validation -------------------------------------------------------------
-
-$recipients = @($To) + @($Cc) + @($Bcc) | Where-Object { $_ }
-if ($recipients.Count -eq 0) {
-  Write-Log -Message 'At least one recipient (-To, -Cc or -Bcc) is required.' -Color Red
-  Add-OperationResult -Results $_results -Target 'Recipients' -Source 'SMTP' -Action 'Validate' -Status 'Failed' -Detail 'No recipients specified.'
-  exit 1
-}
-
-$attachmentPaths = @()
-foreach ($attachment in @($Attachments | Where-Object { $_ })) {
-  $resolved = $null
-  try {
-    $resolved = (Get-Item -LiteralPath $attachment -ErrorAction Stop).FullName
-  }
-  catch {
-    $resolved = $null
-  }
-  if (-not $resolved) {
-    Write-Log -Message "Attachment not found: '$attachment'" -Color Red
-    Add-OperationResult -Results $_results -Target $attachment -Source 'SMTP' -Action 'Validate' -Status 'Failed' -Detail 'Attachment file not found.'
-    if ($PassThru -or $DryRun) { $_results }
-    exit 1
-  }
-  $attachmentPaths += $resolved
-}
-
-if (-not $Body -and -not $BodyHtml) {
-  Write-Log -Message 'A message body (-Body or -BodyHtml) is required.' -Color Red
-  Add-OperationResult -Results $_results -Target 'Body' -Source 'SMTP' -Action 'Validate' -Status 'Failed' -Detail 'No message body specified.'
-  exit 1
-}
-
-Add-OperationResult -Results $_results -Target 'Recipients' -Source 'SMTP' -Action 'Validate' -Status 'Completed' -Detail ($recipients -join ', ')
-if ($attachmentPaths.Count -gt 0) {
-  Add-OperationResult -Results $_results -Target 'Attachments' -Source 'SMTP' -Action 'Validate' -Status 'Completed' -Detail ($attachmentPaths -join ', ')
-}
-
-Write-Log -Message "Would send '$Subject' to $($recipients -join ', ') via $SmtpServer`:$Port" -Color Cyan
-
-# ---- Send -------------------------------------------------------------------
-
-if (-not $PSCmdlet.ShouldProcess("$($recipients -join ', ')", "Send message via $SmtpServer`:$Port")) {
-  Add-OperationResult -Results $_results -Target $Subject -Source 'SMTP' -Action 'Send' -Status 'Skipped' -Detail 'WhatIf - message not sent.'
-  $_operationLog = Write-OperationResultLog -Results $_results -ScriptName 'Send-SMTPMessage' -Name 'winkit'
-  if ($_operationLog) { Write-Log -Message "Operation log: $_operationLog" -Color Gray }
-  if ($PassThru -or $DryRun) { $_results }
-  exit 0
-}
-
+# Build the message once so previews validate the same addresses as a live send.
 $message = $null
 $client = $null
+$attachmentPaths = @()
+$action = 'Validate'
+$target = 'Recipients'
+$sent = $false
+
 try {
-  $message = New-Object System.Net.Mail.MailMessage
-  $message.From = [System.Net.Mail.MailAddress]::new($From)
+  $message = [System.Net.Mail.MailMessage]::new()
   foreach ($recipient in $To) {
     $message.To.Add($recipient)
   }
-  foreach ($recipient in @($Cc)) {
+  foreach ($recipient in $Cc) {
     $message.CC.Add($recipient)
   }
-  foreach ($recipient in @($Bcc)) {
+  foreach ($recipient in $Bcc) {
     $message.Bcc.Add($recipient)
   }
+
+  $recipients = @($To) + @($Cc) + @($Bcc) | Where-Object { $_ }
+  Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Completed' -Detail ($recipients -join ', ')
+
+  $target = 'From'
+  $message.From = [System.Net.Mail.MailAddress]::new($From)
+  $target = 'Subject'
   $message.Subject = $Subject
 
+  $target = 'Body'
   if ($BodyHtml) {
     $message.IsBodyHtml = $true
     $message.Body = $BodyHtml
   }
-  else {
+  elseif ($Body) {
     $message.Body = $Body
   }
-
-  foreach ($attachmentPath in $attachmentPaths) {
-    $attachment = New-Object System.Net.Mail.Attachment($attachmentPath)
-    $message.Attachments.Add($attachment)
+  else {
+    throw 'No message body specified.'
   }
 
-  $client = New-Object System.Net.Mail.SmtpClient($SmtpServer, $Port)
-  $client.EnableSsl = $Ssl
-  $client.Timeout = ($TimeoutSeconds * 1000)
-  if ($Credential) {
-    $client.Credentials = $Credential.GetNetworkCredential()
+  foreach ($attachment in $Attachments) {
+    $target = $attachment
+    $file = Get-Item -LiteralPath $attachment -ErrorAction Stop
+    if ($file -isnot [System.IO.FileInfo]) {
+      throw 'An attachment must be a file.'
+    }
+    $attachmentPaths += $file.FullName
   }
 
-  $client.Send($message)
-  Add-OperationResult -Results $_results -Target $Subject -Source 'SMTP' -Action 'Send' -Status 'Completed' -Detail "Sent to $($recipients -join ', ') via $SmtpServer`:$Port."
+  if ($attachmentPaths.Count -gt 0) {
+    Add-OperationResult -Results $_results -Target 'Attachments' -Source 'SMTP' -Action $action -Status 'Completed' -Detail ($attachmentPaths -join ', ')
+  }
+
+  # Open files and create the SMTP client only after confirmation.
+  $action = 'Send'
+  $target = $Subject
+  if ($PSCmdlet.ShouldProcess(($recipients -join ', '), "Send message via $SmtpServer`:$Port")) {
+    foreach ($attachmentPath in $attachmentPaths) {
+      $message.Attachments.Add([System.Net.Mail.Attachment]::new($attachmentPath))
+    }
+
+    $client = New-Object System.Net.Mail.SmtpClient($SmtpServer, $Port)
+    $client.EnableSsl = $Ssl
+    $client.Timeout = $TimeoutSeconds * 1000
+    if ($Credential) {
+      $client.Credentials = $Credential.GetNetworkCredential()
+    }
+
+    $client.Send($message)
+    $sent = $true
+    Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Completed' -Detail "Sent to $($recipients -join ', ') via $SmtpServer`:$Port."
+  }
+  else {
+    Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Skipped' -Detail 'Message not sent.'
+  }
 }
 catch {
-  Add-OperationResult -Results $_results -Target $Subject -Source 'SMTP' -Action 'Send' -Status 'Failed' -Detail $_.Exception.Message
+  Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Failed' -Detail $_.Exception.Message
+  Write-Log -Message $_.Exception.Message -Color Red
 }
 finally {
   if ($message) {
-    foreach ($attachment in @($message.Attachments)) {
-      $attachment.Dispose()
-    }
     $message.Dispose()
   }
   if ($client) {
@@ -293,5 +274,7 @@ if ($failed.Count -gt 0) {
   exit 1
 }
 
-Write-Log -Message 'Message sent successfully.' -Color Green
+if ($sent) {
+  Write-Log -Message 'Message sent successfully.' -Color Green
+}
 exit 0
