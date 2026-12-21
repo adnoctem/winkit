@@ -7,6 +7,8 @@ extend-ignore-identifiers-re = [".*MAK*", ".*mak*"]
 extend-ignore-re = ['/fo\b', 'ist ein Verarbeitungsfehler aufgetreten']
 
 [default.extend-identifiers]
+# SMTP greeting used by the local relay fixture.
+HELO = "HELO"
 MAK = "MAK"
 mak = "mak"
 # Preserve the vendor spelling in Windows package identifiers.

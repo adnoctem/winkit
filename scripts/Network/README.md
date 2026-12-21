@@ -24,3 +24,7 @@ From the installed winkit directory, with a full backup stored at `C:\FirewallBu
 Get-Help .\scripts\Network\Build-PfSenseConfig.ps1 -Full
 Get-Help .\scripts\Network\New-WGPeerConfig.ps1 -Full
 ```
+
+For SMTP, use `-Ssl` to require STARTTLS and `-PassThru` to inspect the Send result. `Accepted` means the relay accepted the message.
+`Rejected` means the relay declined every recipient. For `Partial` or `Unknown`, check relay tracking before retrying to avoid duplicate
+delivery. The script exits with code 1 on these failures. Summaries show only the number of blind copies.

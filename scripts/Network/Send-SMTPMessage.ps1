@@ -20,6 +20,10 @@
   (e.g. an Exchange server or a domain controller relaying for the local
   network).
 
+  The Send result reports relay acceptance. Partial and Rejected both exit 1.
+  For Partial or Unknown, check relay tracking before retrying to avoid
+  duplicate delivery. Blind copies appear only as a count in summaries.
+
   Use -DryRun to render and validate the message without sending anything.
 
 .PARAMETER To
@@ -54,7 +58,7 @@
   SMTP port. Defaults to 25.
 
 .PARAMETER Ssl
-  Use SSL/TLS (SmtpClient EnableSsl) for the connection.
+  Require STARTTLS on the SMTP connection. Use this with authenticated relays.
 
 .PARAMETER Credential
   Optional credentials for SMTP authentication, as a PSCredential.
@@ -175,6 +179,8 @@ $attachmentPaths = @()
 $action = 'Validate'
 $target = 'Recipients'
 $sent = $false
+$attempted = $false
+$properties = @{}
 
 try {
   $message = [System.Net.Mail.MailMessage]::new()
@@ -184,11 +190,17 @@ try {
   foreach ($recipient in $Cc) {
     $message.CC.Add($recipient)
   }
+  $target = 'Bcc'
   foreach ($recipient in $Bcc) {
     $message.Bcc.Add($recipient)
   }
 
-  $recipients = @($To) + @($Cc) + @($Bcc) | Where-Object { $_ }
+  $target = 'Recipients'
+  $recipientCount = $message.To.Count + $message.CC.Count + $message.Bcc.Count
+  $recipients = @($message.To) + @($message.CC)
+  if ($message.Bcc.Count) {
+    $recipients += "Bcc count: $($message.Bcc.Count)"
+  }
   Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Completed' -Detail ($recipients -join ', ')
 
   $target = 'From'
@@ -236,17 +248,63 @@ try {
       $client.Credentials = $Credential.GetNetworkCredential()
     }
 
+    $attempted = $true
     $client.Send($message)
     $sent = $true
-    Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Completed' -Detail "Sent to $($recipients -join ', ') via $SmtpServer`:$Port."
+    $properties = @{
+      Acceptance    = 'Accepted'
+      AcceptedCount = $recipientCount
+      RejectedCount = 0
+    }
+    $detail = "Accepted for $($recipients -join ', ') via $SmtpServer`:$Port."
+    Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Completed' -Detail $detail -Property $properties
   }
   else {
     Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Skipped' -Detail 'Message not sent.'
   }
 }
 catch {
-  Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Failed' -Detail $_.Exception.Message
-  Write-Log -Message $_.Exception.Message -Color Red
+  $failure = $_.Exception
+  $detail = $failure.Message
+  if ($target -eq 'Bcc' -and $action -eq 'Validate') {
+    $detail = 'Invalid blind copy recipient.'
+  }
+  elseif ($attempted) {
+    # SMTP replies may echo a blind address. Only report structured status and counts.
+    while ($failure.InnerException -and $failure -isnot [Net.Mail.SmtpException]) {
+      $failure = $failure.InnerException
+    }
+    $properties.Acceptance = 'Unknown'
+    $detail = 'Relay acceptance unknown. Check tracking before retrying.'
+    if ($failure -is [Net.Mail.SmtpException]) {
+      $properties.SmtpStatus = [string]$failure.StatusCode
+      $detail = "SMTP $($properties.SmtpStatus). $detail"
+    }
+
+    $rejected = 0
+    if ($failure -is [Net.Mail.SmtpFailedRecipientsException]) {
+      $rejected = $failure.InnerExceptions.Length
+    }
+    elseif ($failure -is [Net.Mail.SmtpFailedRecipientException]) {
+      $rejected = 1
+    }
+
+    if ($rejected -gt 0 -and $rejected -le $recipientCount) {
+      $properties.RejectedCount = $rejected
+      $properties.AcceptedCount = $recipientCount - $rejected
+      if ($properties.AcceptedCount -gt 0) {
+        $properties.Acceptance = 'Partial'
+        $detail = "Relay accepted $($properties.AcceptedCount) and rejected $rejected. Check tracking before retrying. Do not resend to the full list."
+      }
+      else {
+        $properties.Acceptance = 'Rejected'
+        $detail = "Relay rejected all $rejected recipients."
+      }
+    }
+  }
+
+  Add-OperationResult -Results $_results -Target $target -Source 'SMTP' -Action $action -Status 'Failed' -Detail $detail -Property $properties
+  Write-Log -Message $detail -Color Red
 }
 finally {
   if ($message) {
@@ -270,7 +328,7 @@ if ($PassThru -or $DryRun) {
 }
 
 if ($failed.Count -gt 0) {
-  Write-Log -Message 'Message could not be sent - see the results above.' -Color Red
+  Write-Log -Message 'Message processing incomplete - see the results above.' -Color Red
   exit 1
 }
 
