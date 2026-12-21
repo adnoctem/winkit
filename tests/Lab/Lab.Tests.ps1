@@ -176,3 +176,59 @@ Describe 'Local lab boundaries' {
     Should -Invoke Start-Sleep -Times 0
   }
 }
+
+Describe 'Isolated SMTP submission certificate checks' {
+  BeforeAll {
+    if (-not ('LabSubmission' -as [type])) {
+      Add-Type -Path (Join-Path $PSScriptRoot 'LabSubmission.cs') -ErrorAction Stop
+    }
+    $key = [Security.Cryptography.RSACng]::new(2048)
+    $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
+      'CN=mail.example.invalid',
+      $key,
+      [Security.Cryptography.HashAlgorithmName]::SHA256,
+      [Security.Cryptography.RSASignaturePadding]::Pkcs1
+    )
+    $now = [DateTimeOffset]::Now
+    $leaf = $request.CreateSelfSigned($now.AddMinutes(-2), $now.AddDays(1))
+    $script:labExpired = $request.CreateSelfSigned($now.AddDays(-2), $now.AddDays(-1))
+    $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+    $chain.ChainPolicy.RevocationMode = 'NoCheck'
+    $null = $chain.Build($leaf)
+    $hash = [Security.Cryptography.SHA256]::Create()
+    $script:labPin = [BitConverter]::ToString($hash.ComputeHash($leaf.RawData)).Replace('-', '')
+    $script:labChainError = [Net.Security.SslPolicyErrors]::RemoteCertificateChainErrors
+    $script:labNameError = [Net.Security.SslPolicyErrors]::RemoteCertificateNameMismatch
+  }
+
+  AfterAll {
+    $chain.Dispose()
+    $leaf.Dispose()
+    $script:labExpired.Dispose()
+    $key.Dispose()
+    $hash.Dispose()
+  }
+
+  It 'retains normal certificate validation when no pin is configured' {
+    $probe = [LabSubmission]::new('')
+    $probe.Validate($null, $leaf, $chain, $script:labChainError) | Should -BeFalse
+    $probe.Validate($null, $leaf, $chain, $script:labNameError) | Should -BeFalse
+    $probe.Validate($null, $leaf, $chain, 'None') | Should -BeTrue
+  }
+
+  It 'allows only the specified self-signed leaf with an otherwise valid identity' {
+    $probe = [LabSubmission]::new($script:labPin)
+    $probe.Validate($null, $leaf, $chain, $script:labChainError) | Should -BeTrue
+    $probe.Validate($null, $leaf, $chain, ($script:labChainError -bor $script:labNameError)) | Should -BeFalse
+    $probe.Validate($null, $leaf, $null, $script:labChainError) | Should -BeFalse
+    $wrong = [LabSubmission]::new('0' * 64)
+    $wrong.Validate($null, $leaf, $chain, 'None') | Should -BeFalse
+    $wrong.Validate($null, $leaf, $chain, $script:labChainError) | Should -BeFalse
+  }
+
+  It 'rejects expired certificates even with the exact fingerprint' {
+    $oldPin = [BitConverter]::ToString($hash.ComputeHash($script:labExpired.RawData)).Replace('-', '')
+    $probe = [LabSubmission]::new($oldPin)
+    $probe.Validate($null, $script:labExpired, $chain, 'None') | Should -BeFalse
+  }
+}

@@ -12,6 +12,9 @@
   Send two internal messages to configured test mailboxes and verify their delivery.
 .PARAMETER Submission
   Prompt separately for each test sender and require STARTTLS on port 587.
+.PARAMETER SenderCredential
+  Optional pair of in-memory synthetic mailbox credentials for submission only.
+  Their usernames must match the configured mailboxes. Otherwise prompt locally.
 .PARAMETER DomainCredential
   Optional in-memory credential for the configured operator. Otherwise prompt locally.
 .PARAMETER Plan
@@ -35,6 +38,9 @@ param (
   [switch]
   $Submission,
 
+  [pscredential[]]
+  $SenderCredential,
+
   [pscredential]
   $DomainCredential,
 
@@ -48,6 +54,13 @@ $config = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'lab.l
 $targets = @(Get-LabTarget $config -Exchange:($Suite -eq 'Exchange') -MailFlow:$MailFlow)
 if ($Submission -and -not $MailFlow) {
   throw 'Submission requires -MailFlow.'
+}
+if ($SenderCredential -and (-not $Submission -or $SenderCredential.Count -ne 2)) {
+  throw 'Provide two sender credentials only with -Submission.'
+}
+if ($Submission -and $config.ContainsKey('SubmissionCertificateSha256') -and
+  ($config.SubmissionCertificateSha256 -isnot [string] -or $config.SubmissionCertificateSha256 -notmatch '\A[0-9a-f]{64}\z')) {
+  throw 'Expected a SHA-256 fingerprint for the lab SMTP certificate.'
 }
 if ($Plan) {
   $targets
@@ -76,7 +89,16 @@ $senders = @{}
 if ($Submission) {
   foreach ($mailbox in $config.Mailboxes) {
     $address = "$mailbox@$($config.Domain)"
-    $secret = Read-Host "Lab SMTP password for $address" -AsSecureString
+    if ($SenderCredential) {
+      $account = @($SenderCredential | Where-Object UserName -EQ $address)
+      if ($account.Count -ne 1) {
+        throw 'Sender credentials must match the two configured addresses.'
+      }
+      $secret = $account[0].Password.Copy()
+    }
+    else {
+      $secret = Read-Host "Lab SMTP password for $address" -AsSecureString
+    }
     if (-not $secret.Length) {
       throw 'Lab submission cancelled.'
     }
@@ -188,6 +210,9 @@ try {
       Copy-Item -LiteralPath "$repo\scripts\Server\Exchange\Test-ExchangeServer.ps1", "$repo\scripts\Server\Exchange\Initialize-ExchangeServer.ps1" -Destination "$payload\Exchange"
       Copy-Item -LiteralPath "$repo\scripts\Server\lib\ServerHealth.ps1" -Destination "$payload\lib"
       Copy-Item -LiteralPath "$repo\scripts\Network\Send-SMTPMessage.ps1" -Destination $payload
+      if ($Submission) {
+        Copy-Item -LiteralPath "$PSScriptRoot\LabSubmission.cs" -Destination $payload
+      }
       Add-Type -AssemblyName System.IO.Compression.FileSystem
       [IO.Compression.ZipFile]::CreateFromDirectory($payload, "$output\payload.zip")
       $hash = (Get-FileHash -LiteralPath "$output\payload.zip").Hash

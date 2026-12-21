@@ -115,6 +115,27 @@ try {
       $counts[$address] = Get-LabInboxCount $address
     }
 
+    if ($Submission) {
+      # Check the same endpoint from the same client before presenting either password.
+      Add-Type -Path (Join-Path $Stage 'LabSubmission.cs') -ErrorAction Stop
+      $probe = [LabSubmission]::new([string]$Config.SubmissionCertificateSha256)
+      $evidence.Submission = [ordered]@{
+        Server            = $server
+        Port              = 587
+        CertificateSha256 = $Config.SubmissionCertificateSha256
+        Anonymous         = @()
+      }
+      foreach ($address in $mailboxes) {
+        $protocol = $probe.CheckAnonymous($server, $address)
+        $evidence.Submission.Anonymous += [pscustomobject]@{
+          Sender   = $address
+          Protocol = $protocol
+          Response = 530
+        }
+      }
+      Write-Information 'Both anonymous MAIL FROM commands were refused over STARTTLS.' -InformationAction Continue
+    }
+
     $start = (Get-Date).AddMinutes(-1)
     foreach ($i in 0, 1) {
       $from = $mailboxes[$i]
@@ -148,7 +169,24 @@ try {
         throw 'SMTP preview failed.'
       }
       Write-Information "Preview skipped delivery. Sending $($params.Subject) to $to" -InformationAction Continue
-      $sent = & $scriptPath @params
+      # Windows PowerShell SmtpClient uses the process-wide callback. This worker
+      # has its own process. Restore the original policy before querying Exchange.
+      if ($Submission) {
+        $previous = [Net.ServicePointManager]::ServerCertificateValidationCallback
+        $protocols = [Net.ServicePointManager]::SecurityProtocol
+        try {
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          [Net.ServicePointManager]::ServerCertificateValidationCallback = $probe.Validator
+          $sent = & $scriptPath @params
+        }
+        finally {
+          [Net.ServicePointManager]::ServerCertificateValidationCallback = $previous
+          [Net.ServicePointManager]::SecurityProtocol = $protocols
+        }
+      }
+      else {
+        $sent = & $scriptPath @params
+      }
       $submissionResult = $sent | Where-Object Action -EQ Send
       if ($LASTEXITCODE -or $submissionResult.Acceptance -ne 'Accepted') {
         throw "Check tracking for $($params.Subject) before retrying."

@@ -39,9 +39,29 @@ distinct local parts starting with `flow-`. Do not use shared or personal accoun
 .\winkit.ps1 test -Lab -Suite Exchange -MailFlow -Submission
 ```
 
-The first command uses the isolated relay on port 25. The optional second variant requires a trusted STARTTLS certificate and a connector
-requiring authentication on port 587. Enter each sender's password separately. It supplies credentials and requires TLS. Verify connector
-policy before treating delivery as evidence of authenticated submission. No test changes certificate trust.
+The first command uses the isolated relay on port 25. The second requires STARTTLS with TLS 1.2 and authenticated submission on port 587.
+Enter each sender's password separately. Before sending, the suite opens a TLS connection for each sender without authenticating. It
+requires the server to advertise AUTH and reject anonymous MAIL FROM with a 530 response. It never submits message data during these checks.
+
+The default uses normal Windows certificate validation. For a self-signed lab certificate, obtain the SHA-256 fingerprint of the public
+certificate independently from the Mailbox VM. Verify that the certificate covers the server's DNS name and is configured for SMTP. For
+example, run this in the guest with the certificate's thumbprint.
+
+```powershell
+$thumbprint = Read-Host 'SMTP certificate thumbprint'
+$cert = Get-Item -LiteralPath "Cert:\LocalMachine\My\$thumbprint"
+$hash = [Security.Cryptography.SHA256]::Create()
+try {
+  [BitConverter]::ToString($hash.ComputeHash($cert.RawData)).Replace('-', '')
+}
+finally {
+  $hash.Dispose()
+}
+```
+
+Set `SubmissionCertificateSha256` in the local inventory to the resulting 64 hexadecimal characters. Never derive the trusted value from an
+unauthenticated network probe. The isolated Windows PowerShell worker accepts only that certificate and still checks its name and validity.
+It restores the TLS settings after each send. No certificate store or Exchange configuration is changed.
 
 Each invocation previews and sends one plain-text message and one HTML message in the opposite direction with a synthetic attachment. Checks
 require one matching DELIVER event and a one-item Inbox increase per direction. The two messages remain for inspection. Check tracking
