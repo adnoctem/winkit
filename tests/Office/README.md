@@ -14,8 +14,8 @@ The `tests/Office` directory holds the winkit testing solution for the `scripts/
 .\winkit.ps1 test
 ```
 
-Integration files are excluded automatically; these tests do not require Outlook. The transport Message-ID parser (`Get-TransportMessageId`)
-is tested separately in the AdNoctem.Substrate.PowerShell repository.
+The offline suite feeds seeded messages through the compiled Substrate Message-ID parser and the optimizer using in-memory folders. It
+checks preview, duplicate moves, a second pass, and concurrent report creation. No Outlook profile is opened.
 
 The Office suite requires AdNoctem.Substrate.PowerShell 0.5.4, including ODT identity validation, archive append, repair metadata and PST
 lifetime helpers. Its module tests cover standard identities, the Outlook 2007 MAPI fallback, search folders, exact path selection, and
@@ -110,7 +110,7 @@ Normal script invocations default to Inbox alone. The suite does not automatical
 The floor is Outlook 2007. To validate:
 
 1. Prepare an isolated Windows VM compatible with both Office 2007 and the required PowerShell host.
-2. Install PowerShell 5.1 (x86), then run `.\winkit.ps1 init` in that host to install the pinned modules.
+2. Use Windows PowerShell 5.1 (x64), then run `.\winkit.ps1 init` in that host to install the pinned modules.
 3. Create the disposable profile and run `.\winkit.ps1 test -Outlook` from x64 PowerShell using object-model fixtures.
 
 ### Extending

@@ -2261,6 +2261,73 @@ Describe 'Outlook store selection and preview' {
     Should -Invoke Get-OutlookSubFolder -Times 0 -ParameterFilter { $Create }
   }
 
+  It 'replays the seeded Outlook fixture through duplicate review without moving a message twice' {
+    $generator = Join-Path $script:OfficePath 'New-TestOutlookMessage.ps1'
+    $optimizer = Join-Path $script:OfficePath 'Optimize-Outlook.ps1'
+    $plan = & $generator -Count 20 -Seed 42 -DuplicateRatio 0.25 -Sort OldToNew -DryRun
+    $plan.Count | Should -Be 20
+    $plan[0].Target | Should -Be 'Winkit synthetic 1 (seed 42)'
+    $plan[-1].Target | Should -Be 'Winkit synthetic 20 (seed 42)'
+    @($plan.MessageId | Select-Object -Unique).Count | Should -Be 15
+
+    foreach ($row in $plan) {
+      $item = New-FakeMail -Id $row.Target -MessageId $row.MessageId
+      $item.SourceItems = $script:Source.Items
+      $item.ReceivedTime = $row.Received
+      $accessor = [pscustomobject]@{ Header = "Message-ID: $($row.MessageId)" }
+      $accessor | Add-Member ScriptMethod GetProperty {
+        param (
+          [string]
+          $Tag
+        )
+
+        if ($Tag -notlike '*/0x007D001E') {
+          throw 'Only ANSI headers available'
+        }
+        $this.Header
+      }
+      $item | Add-Member NoteProperty PropertyAccessor $accessor
+      $null = $script:Source.Items.Values.Add($item)
+    }
+    $review = New-FakeFolder -Name '_Duplicates_Review'
+    $review.FolderPath = $script:Source.FolderPath + '\_Duplicates_Review'
+    $null = $script:Source.Folders.Values.Add($review)
+    Mock Get-OutlookSubFolder { $review } -ParameterFilter { $Create -and $Name -eq '_Duplicates_Review' }
+    $options = @{
+      FolderName = ''
+      Recurse    = $true
+      Confirm    = $false
+      PassThru   = $true
+    }
+
+    $preview = & $optimizer @options -DryRun
+    @($preview | Where-Object Detail -eq 'DryRun').Count | Should -Be 5
+    $review.Items.Count | Should -Be 0
+    $script:Source.Items.Count | Should -Be 20
+
+    $applied = & $optimizer @options
+    @($applied | Where-Object Status -eq 'Moved').Count | Should -Be 5
+    $review.Items.Count | Should -Be 5
+    $script:Source.Items.Count | Should -Be 15
+
+    $repeat = & $optimizer @options
+    @($repeat | Where-Object Status -eq 'Kept').Count | Should -Be 15
+    @($repeat | Where-Object Status -in 'Moved', 'Failed').Count | Should -Be 0
+    $review.Items.Count | Should -Be 5
+  }
+
+  It 'preserves a file created while Show-OutlookState is collecting data' {
+    $destination = Join-Path $TestDrive 'Show-OutlookState.json'
+    Mock ConvertTo-FormattedJson {
+      [IO.File]::WriteAllText($destination, 'other report')
+      '{}'
+    }
+    $path = Join-Path $script:OfficePath 'Show-OutlookState.ps1'
+    $result = & $path -FolderName '' -ReportPath $destination -PassThru -WarningAction SilentlyContinue
+    $result.ReportPath | Should -BeNullOrEmpty
+    [IO.File]::ReadAllText($destination) | Should -Be 'other report'
+  }
+
   It 'sorts synthetic-message reports <Order> using planned received dates' -ForEach @(
     @{ Order = 'OldToNew'; First = 'Winkit synthetic 1 (seed 1)' }
     @{ Order = 'NewToOld'; First = 'Winkit synthetic 3 (seed 1)' }
@@ -2737,6 +2804,18 @@ Describe 'Outlook account and delivery store inventory' {
     @($inventory.Findings | Where-Object { $_.Code -eq 'HeaderOnlyItems' }).Count | Should -Be 1
     @($inventory.Findings | Where-Object { $_.Code -eq 'SynchronizedStore' })[0].Detail | Should -Match 'mirrors server state'
     $inventory.CriticalCount | Should -Be 0
+  }
+
+  It 'preserves a file created while Show-OutlookAccount is collecting data' {
+    $destination = Join-Path $TestDrive 'Show-OutlookAccount.json'
+    Mock ConvertTo-FormattedJson {
+      [IO.File]::WriteAllText($destination, 'other report')
+      '{}'
+    }
+    $path = Join-Path $script:OfficePath 'Show-OutlookAccount.ps1'
+    $result = & $path -ReportPath $destination -PassThru -WarningAction SilentlyContinue
+    $result.ReportPath | Should -BeNullOrEmpty
+    [IO.File]::ReadAllText($destination) | Should -Be 'other report'
   }
 
   It 'writes a JSON report only when a destination is supplied' {

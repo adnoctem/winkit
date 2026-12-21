@@ -208,31 +208,45 @@ $_inclusionGroups = [ordered]@{
 
 $_results = New-Object System.Collections.ArrayList
 
+# The parser ships in the pinned module's interop assembly, loaded lazily by its cmdlets.
+if (-not ('AdNoctem.Substrate.Interop.MailHeaderParser' -as [type])) {
+  $module = Get-Module -Name AdNoctem.Substrate.PowerShell |
+    Where-Object Version -eq ([version]'0.5.4') |
+    Select-Object -First 1
+  $assembly = Join-Path $module.ModuleBase "lib/$PSEdition/AdNoctem.Substrate.Interop.dll"
+  Add-Type -LiteralPath $assembly -ErrorAction Stop
+}
+
 function Get-MessageId {
-  [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingEmptyCatchBlock', '', Justification = 'Outlook exposes either Unicode or ANSI headers depending on the item.')]
   param (
     [object]
     $Item
   )
 
-  $_propertyAccessor = $null
   try {
     $_propertyAccessor = $Item.PropertyAccessor
-    foreach ($_tag in $script:HDR_TAGS) {
-      try {
-        $_headers = $_propertyAccessor.GetProperty($_tag)
-        if (-not [string]::IsNullOrWhiteSpace($_headers)) {
-          $_messageId = Get-TransportMessageId -HeaderText ([string]$_headers)
-          if (-not [string]::IsNullOrWhiteSpace($_messageId)) {
-            return $_messageId
-          }
-        }
-      }
-      catch { }
-    }
   }
   catch {
     return $null
+  }
+
+  try {
+    foreach ($_tag in $script:HDR_TAGS) {
+      try {
+        $_headers = $_propertyAccessor.GetProperty($_tag)
+      }
+      catch {
+        # A store may expose only the Unicode or only the ANSI property.
+        continue
+      }
+
+      if (-not [string]::IsNullOrWhiteSpace($_headers)) {
+        $_messageId = [AdNoctem.Substrate.Interop.MailHeaderParser]::GetTransportMessageId([string]$_headers)
+        if ($_messageId) {
+          return $_messageId
+        }
+      }
+    }
   }
   finally {
     Remove-ComObject $_propertyAccessor

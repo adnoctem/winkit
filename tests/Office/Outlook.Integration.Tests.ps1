@@ -91,6 +91,7 @@ Describe 'New-TestOutlookMessage' {
   It 'creates the requested number of deterministic items' {
     $_generatorArgs = @{
       Count          = 20
+      Sort           = 'OldToNew'
       Seed           = 42
       DuplicateRatio = 0.25
       StoreName      = $script:StoreName
@@ -210,6 +211,7 @@ Describe 'New-TestOutlookMessage determinism' {
   It 'seeds a deterministic Message-ID sequence with duplicates' {
     $_generatorArgs = @{
       Count            = 8
+      Sort             = 'OldToNew'
       Seed             = 7
       DuplicateRatio   = 0.25
       StoreName        = $script:StoreName

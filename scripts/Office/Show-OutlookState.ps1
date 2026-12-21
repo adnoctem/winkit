@@ -991,7 +991,17 @@ if ($_reportPath) {
   try {
     $_json = $_state | ConvertTo-FormattedJson -Depth 8
     $_encoding = New-Object Text.UTF8Encoding($true)
-    [IO.File]::WriteAllText($_reportPath, $_json, $_encoding)
+    # The destination may have appeared during a long survey.
+    $_stream = [IO.File]::Open($_reportPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+      $_preamble = $_encoding.GetPreamble()
+      $_stream.Write($_preamble, 0, $_preamble.Length)
+      $_bytes = $_encoding.GetBytes($_json)
+      $_stream.Write($_bytes, 0, $_bytes.Length)
+    }
+    finally {
+      $_stream.Dispose()
+    }
     Write-Log -Message "`nJSON report: $_reportPath" -Color Cyan
   }
   catch {
