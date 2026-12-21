@@ -20,6 +20,8 @@
 .continue/
 
 # local integrations
+tests/Lab/lab.local.psd1
+tests/Lab/lab.deployment.psd1
 .ollama/
 .openwebui/
 .crewai/

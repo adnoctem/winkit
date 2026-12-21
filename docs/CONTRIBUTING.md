@@ -214,7 +214,10 @@ The hooks invoke `.\winkit.ps1 format -Check` and `.\winkit.ps1 lint` with zero 
 
 ### Running Tests
 
-Run all Pester tests:
+CI runs the offline Pester suite in Windows PowerShell 5.1 and PowerShell 7. Host-specific suites can skip unsupported cases. See
+[local VMware lab validation](../tests/Lab/README.md) for opt-in AD, Exchange and deployment checks.
+
+Run the offline Pester suite from the repository root.
 
 ```pwsh
 .\winkit.ps1 test

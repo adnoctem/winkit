@@ -13,6 +13,19 @@
   repository instead.
 .PARAMETER Outlook
   Enable the Outlook integration tests (tests/Office/Outlook.Integration.Tests.ps1).
+.PARAMETER Lab
+  Run only the local VMware operational checks. Requires tests/Lab/lab.local.psd1.
+.PARAMETER Suite
+  Choose ActiveDirectory or Exchange. Exchange checks directory readiness first.
+.PARAMETER MailFlow
+  Deliver one synthetic message each way between the two configured lab mailboxes.
+.PARAMETER Submission
+  Use each test sender's own credential and require STARTTLS on port 587.
+.PARAMETER Plan
+  Validate local lab configuration and list targets without starting guests or signing in.
+.EXAMPLE
+  PS> ./tools/test.ps1 -Lab -Suite Exchange -MailFlow
+  Check both controllers and Exchange, then verify internal delivery.
 .EXAMPLE
   PS> ./tools/test.ps1
   Runs the winkit logic test suite.
@@ -26,15 +39,42 @@
   License: MIT
 #>
 
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Logic')]
 param (
+  [Parameter(ParameterSetName = 'Logic')]
   [switch]
-  $Outlook
+  $Outlook,
+
+  [Parameter(Mandatory = $true, ParameterSetName = 'Lab')]
+  [switch]
+  $Lab,
+
+  [Parameter(ParameterSetName = 'Lab')]
+  [ValidateSet('ActiveDirectory', 'Exchange')]
+  [string]
+  $Suite = 'ActiveDirectory',
+
+  [Parameter(ParameterSetName = 'Lab')]
+  [switch]
+  $MailFlow,
+
+  [Parameter(ParameterSetName = 'Lab')]
+  [switch]
+  $Submission,
+
+  [Parameter(ParameterSetName = 'Lab')]
+  [switch]
+  $Plan
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repositoryRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Split-Path -Path $PSScriptRoot -Parent))
+if ($Lab) {
+  & (Join-Path $repositoryRoot 'tests/Lab/Invoke-LabValidation.ps1') -Suite $Suite -MailFlow:$MailFlow -Submission:$Submission -Plan:$Plan
+  exit 0
+}
+
 $requirements = Import-PowerShellDataFile -LiteralPath (Join-Path $repositoryRoot 'requirements.psd1')
 Import-Module Pester -RequiredVersion $requirements.Pester -ErrorAction Stop
 $testsPath = Join-Path -Path $repositoryRoot -ChildPath 'tests'
