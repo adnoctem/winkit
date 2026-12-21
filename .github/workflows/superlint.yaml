@@ -80,15 +80,23 @@ jobs:
           Import-Module ActiveDirectory -ErrorAction Stop
 
       - name: Install pinned dependencies
+        id: dependencies
         shell: pwsh
         run: |
           # Both pwsh and the powershell.exe child-process tests search this directory.
-          $version = (Import-PowerShellDataFile ./requirements.psd1)['AdNoctem.Substrate.PowerShell']
+          $pins = Import-PowerShellDataFile ./requirements.psd1
+          $version = $pins['AdNoctem.Substrate.PowerShell']
           $shared = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'
           Save-PSResource -Name AdNoctem.Substrate.PowerShell -Version "[$version]" -Repository PSGallery -TrustRepository -Path $shared -ErrorAction Stop
+          Save-PSResource -Name Pester -Version "[$($pins.Pester)]" -Repository PSGallery -TrustRepository -Path $shared -ErrorAction Stop
           ./winkit.ps1 init
 
-      - name: Run Pester
+      - name: Run Pester on Windows PowerShell 5.1
+        shell: powershell
+        run: ./winkit.ps1 test
+
+      - name: Run Pester on PowerShell 7
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         shell: pwsh
         run: ./winkit.ps1 test
 

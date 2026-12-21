@@ -42,7 +42,7 @@ Describe 'Installed batch launchers' {
     @{ Name = 'ir'; Options = 'Full -OutputPath "report with spaces!" -ListOnly'; Expected = '-Profile|Full|-OutputPath|report with spaces!|-ListOnly' }
   ) {
     $launcher = Join-Path $launcherDirectory "$Name.cmd"
-    $output = 'Y' | cmd.exe /d /c "call `"$launcher`" $Options" 2>&1
+    $output = 'Y' | cmd.exe /d /c "call `"$launcher`" $Options 2>&1"
     $LASTEXITCODE | Should -Be 17 -Because ($output -join [Environment]::NewLine)
     ($output -join [Environment]::NewLine) | Should -Match ([regex]::Escape("ARGV=[$Expected]"))
   }
