@@ -1,3 +1,10 @@
+## [3.6.2](https://github.com/adnoctem/winkit/compare/v3.6.1...v3.6.2) (2026-12-22)
+
+### Bug Fixes
+
+* **scripts:** report partial SMTP acceptance and protect blind recipients ([14cd796](https://github.com/adnoctem/winkit/commit/14cd796f206b8d2708bb2c6313631829799a57e3))
+* **scripts:** restore Outlook message ID parsing and guard report creation ([647572d](https://github.com/adnoctem/winkit/commit/647572d73d39a0c51b0eb0e106729f9e776b72c1))
+
 ## [3.6.1](https://github.com/adnoctem/winkit/compare/v3.6.0...v3.6.1) (2026-12-20)
 
 ### Bug Fixes
