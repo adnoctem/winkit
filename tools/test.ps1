@@ -6,8 +6,8 @@
 .DESCRIPTION
   Runs all Pester tests under the repository tests directory. By default only
   the logic tests that need no external services run. Pass -Outlook to also
-  run the Outlook integration suite, which needs an installed Outlook and
-  creates a disposable scratch PST store for the duration of the run.
+  run the Outlook integration suite against the already open, accountless
+  classic Outlook profile pinned in tests/Office/outlook.local.psd1.
 
   Logic tests for the shared AdNoctem.Substrate.PowerShell module run in the AdNoctem.Substrate.PowerShell
   repository instead.
@@ -22,13 +22,16 @@
 .PARAMETER Submission
   Use each test sender's own credential and require STARTTLS on port 587.
 .PARAMETER Plan
-  Validate local lab configuration and list targets without starting guests or signing in.
+  Validate local configuration without opening Outlook or starting guests.
 .EXAMPLE
   PS> ./tools/test.ps1 -Lab -Suite Exchange -MailFlow
   Check both controllers and Exchange, then verify internal delivery.
 .EXAMPLE
   PS> ./tools/test.ps1
   Runs the winkit logic test suite.
+.EXAMPLE
+  PS> ./tools/test.ps1 -Outlook -Plan
+  Check the Windows identity and disposable PST location without connecting to Outlook.
 .EXAMPLE
   PS> ./tools/test.ps1 -Outlook
   Runs the logic tests plus the Outlook integration tests.
@@ -41,7 +44,7 @@
 
 [CmdletBinding(DefaultParameterSetName = 'Logic')]
 param (
-  [Parameter(ParameterSetName = 'Logic')]
+  [Parameter(Mandatory = $true, ParameterSetName = 'Outlook')]
   [switch]
   $Outlook,
 
@@ -63,6 +66,7 @@ param (
   $Submission,
 
   [Parameter(ParameterSetName = 'Lab')]
+  [Parameter(ParameterSetName = 'Outlook')]
   [switch]
   $Plan
 )
@@ -75,6 +79,19 @@ if ($Lab) {
   exit 0
 }
 
+$office = Join-Path $repositoryRoot 'tests/Office'
+if ($Outlook) {
+  . (Join-Path $office 'OutlookLab.ps1')
+  $inventory = Read-OutlookLabInventory
+  if ($Plan) {
+    Write-Output "Local checks passed for $($inventory.ProfileName). Outlook profile, accounts and StoreID remain unverified."
+    exit 0
+  }
+}
+elseif ($Plan) {
+  throw 'Use -Plan with -Lab or -Outlook.'
+}
+
 $requirements = Import-PowerShellDataFile -LiteralPath (Join-Path $repositoryRoot 'requirements.psd1')
 Import-Module Pester -RequiredVersion $requirements.Pester -ErrorAction Stop
 $testsPath = Join-Path -Path $repositoryRoot -ChildPath 'tests'
@@ -82,11 +99,6 @@ $testsPath = Join-Path -Path $repositoryRoot -ChildPath 'tests'
 if (-not (Test-Path -LiteralPath $testsPath -PathType Container)) {
   Write-Output "No test directory found: $testsPath"
   exit 0
-}
-
-$env:WINKIT_TEST_OUTLOOK = if ($Outlook) { '1' } else { '0' }
-if ($Outlook) {
-  Write-Output 'Outlook integration tests enabled.'
 }
 
 $_testFiles = @(Get-ChildItem -LiteralPath $testsPath -Recurse -Filter '*.Tests.ps1' -File)
@@ -104,8 +116,13 @@ $configuration.Run.Path = $testsPath
 $configuration.Run.Exit = $true
 $configuration.Output.Verbosity = 'Normal'
 
-if (-not $Outlook) {
-  $configuration.Run.ExcludePath = @('*Integration*')
+$configuration.Run.ExcludePath = @('*Integration*')
+if ($Outlook) {
+  # Only this invocation can enable the live container. Child processes and
+  # subsequent Pester runs must never inherit an opt-in from the environment.
+  $integration = Join-Path $office 'Outlook.Integration.Tests.ps1'
+  $configuration.Run.Container = @(New-PesterContainer -Path $integration -Data @{ EnableOutlook = $true })
+  $configuration.Run.SkipRemainingOnFailure = 'Container'
 }
 
 Invoke-Pester -Configuration $configuration

@@ -17,6 +17,10 @@ The `tests/Office` directory holds the winkit testing solution for the `scripts/
 The offline suite feeds seeded messages through the compiled Substrate Message-ID parser and the optimizer using in-memory folders. It
 checks preview, duplicate moves, a second pass, and concurrent report creation. No Outlook profile is opened.
 
+`OutlookLab.Tests.ps1` uses simulated identities, sessions, stores and temporary files. It checks refusal before attachment, profile and
+store changes during a run, explicit target selection after a module reload, archive ownership and safe cleanup. It needs no local
+inventory.
+
 The Office suite requires AdNoctem.Substrate.PowerShell 0.5.4, including ODT identity validation, archive append, repair metadata and PST
 lifetime helpers. Its module tests cover standard identities, the Outlook 2007 MAPI fallback, search folders, exact path selection, and
 ancestor exclusions. winkit tests cover implicit German/renamed Inbox selection, explicit literal names and store roots, failure before
@@ -52,33 +56,47 @@ registry-export failures, manifest hashes, and preserved prior checkpoints using
 - Optional [Redemption](https://www.dimastr.com/redemption/) transport-header and backdated `ReceivedTime` injection requires x64 Outlook
   and x64 Redemption with the supported x64 host; check licensing for your use. Object-model writes are best-effort, and fixture persistence
   must be verified.
-- An interactive MAPI profile. The suite attaches its scratch PST to the active profile and targets that store. It does not create or select
-  a separate profile; use a disposable profile and run as its user, with both Outlook and the test shell non-elevated.
+- An interactive, local standard Windows user dedicated to this lab. An administrator with a filtered token is also refused.
+- Exactly one already running classic Outlook process, in the same Windows session as the test shell. The profile must have zero accounts
+  and exactly one local, disposable default PST. If the installed Outlook version cannot supply this evidence, stop here.
 
-### Disposable test profile (recommended)
+### Pin a disposable test profile
 
-For an extra safety margin, run the suite against a dedicated Outlook profile whose default store is a scratch PST, not the personal
-mailbox:
+Prefer an isolated test VM. On a shared workstation use a separate Windows sign-in with no access to production data. Close other Outlook
+sessions first. Keep personal profiles, mailboxes and exports out of the lab. These checks protect against accidental selection and do not
+isolate untrusted users, add-ins or scripts. A live run must inspect the current session to reject an unexpected profile.
 
-1. Close Outlook. Open Control Panel -> Mail (32-bit for Outlook 2007) -> Show Profiles -> Add.
-2. Configure a test profile with a scratch PST as its default delivery store. If configuring an account, use a disposable test mailbox.
-3. Select that profile with `Always use this profile`, or enable profile selection and choose it when opening Outlook manually. Confirm the
-   intended profile is open before starting the suite. Restore your normal profile selection after testing.
+1. In the dedicated Windows account, prepare an accountless classic Outlook profile. Put its only PST directly under
+   `%USERPROFILE%\WinkitOutlookLab` on a fixed local drive. Use a simple name such as `baseline.pst` and avoid links and junctions.
+2. Copy [outlook.example.psd1](outlook.example.psd1) to `tests/Office/outlook.local.psd1`. The latter is ignored by Git. Supply the PC name
+   from `hostname` and the standard user's SID from `whoami /user`. Keep the file local and credential-free.
+3. Independently confirm the disposable profile name, default PST path and full hexadecimal StoreID. In the **lab profile only**, if the
+   Outlook VBA Immediate window is available, inspect `? Application.Session.CurrentProfileName`, `? Application.Session.Accounts.Count`,
+   `? Application.Session.Stores.Count`, `? Application.Session.DefaultStore.FilePath` and `? Application.Session.DefaultStore.StoreID`.
+   Expect zero accounts and one store. Record the exact profile name, absolute path and full ID in the inventory. Never enroll an unexpected
+   store to make a failed check pass.
 
-The suite creates `%TEMP%\winkit-outlook-test-<run-id>` with its own PSTs and a unique store display name. It retains this directory for
-inspection. For offline rehearsal, backups, and manual archive checks, see the
-[mail archival guide](../../docs/www/Office/Mail-Archival.md#rehearse-and-reduce-a-production-pst).
+The static ID identifies the baseline. Each live run creates a separate source PST and records its own StoreID in memory after checking its
+path. The suite never selects the baseline as a fixture target. If the baseline is recreated, independently verify its new identity.
 
 ### Running
 
 ```powershell
-# from the winkit repository root, in x64 PowerShell
+# From the repository root in x64 PowerShell. No Outlook connection or PST attachment.
+.\winkit.ps1 test -Outlook -Plan
+
+# Live integration only after manually opening the verified disposable profile.
 .\winkit.ps1 test -Outlook
 ```
 
+The plan checks inventory syntax, Windows identity and local filesystem metadata. It cannot verify the running profile, account count,
+StoreID or archive behavior. The live suite uses the pinned Substrate manager with startup disabled and checks the session before attaching
+a PST and on subsequent script connections. Leave Outlook and the test directory alone while it runs. The first failure skips remaining
+tests in the integration file. Direct Pester discovery and ordinary `.\winkit.ps1 test` do not enable live tests.
+
 ### What the suite does
 
-1. Attaches a scratch PST store (`winkit-test-store.pst`).
+1. Attaches `scratch.pst` in a fresh `%USERPROFILE%\WinkitOutlookLab\run-<id>` directory and verifies its identity before naming it.
 2. `New-TestOutlookMessage.ps1` generates 20 deterministic items (seed 42, 25% duplicate Message-IDs) into `WinkitTestData`.
 3. `Optimize-Outlook.ps1` walks the store: asserts the 20 items are seen, a dry run flags exactly 5 duplicates, and the real run moves them
    to the review folder. Deduplication checks require AdNoctem.Substrate.PowerShell 0.5.4. The preview assertion skips when transport
@@ -89,8 +107,8 @@ inspection. For offline rehearsal, backups, and manual archive checks, see the
    succeeds, it also verifies `StartDate`/`EndBefore` bounds select the seeded date window. A final `-Mode Move` run empties the source
    store into another PST. Copy and Move checks reopen their archives and compare actual mail counts with the source counts.
 6. `Repair-OutlookDataFile.ps1` previews a ScanPST run against the archive (dry run only - the real tool opens its own UI).
-7. Attempts to detach the scratch store, releases COM references, and reports the retained artifact directory. Inspect the PSTs there;
-   remove them manually only after closing Outlook and confirming the files are no longer in use.
+7. Rechecks ownership before detaching, releases COM references and retains artifacts. On an identity mismatch a test PST may remain
+   attached. Inspect the disposable profile manually before retrying. Remove artifacts only after closing Outlook and checking file locks.
 
 Archive and optimizer calls explicitly use `-FolderName '' -Recurse` because their synthetic folders are under the scratch store root.
 Normal script invocations default to Inbox alone. The suite does not automatically exercise profile shutdown or backup of real PST files.
@@ -111,7 +129,7 @@ The floor is Outlook 2007. To validate:
 
 1. Prepare an isolated Windows VM compatible with both Office 2007 and the required PowerShell host.
 2. Use Windows PowerShell 5.1 (x64), then run `.\winkit.ps1 init` in that host to install the pinned modules.
-3. Create the disposable profile and run `.\winkit.ps1 test -Outlook` from x64 PowerShell using object-model fixtures.
+3. Use the same inventory and isolation checks. Skip live testing if any required account or store property is unavailable.
 
 ### Extending
 

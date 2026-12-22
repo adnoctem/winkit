@@ -261,13 +261,14 @@ From the repository root in the intended PowerShell host:
 
 ```powershell
 .\winkit.ps1 init
+.\winkit.ps1 test -Outlook -Plan
 .\winkit.ps1 test -Outlook
 ```
 
-Use a disposable profile whose default store is a scratch PST. The suite attaches its own uniquely named scratch store to the active
-profile, detaches it afterward, and retains `%TEMP%\winkit-outlook-test-<run-id>` for inspection. It does not create or select a separate
-profile for you. Failed archive/count assertions are a stop condition. A skipped header/date-dependent check is not a pass; complete missing
-checks with real dated mail in a disposable PST or an appropriately licensed Redemption installation.
+Before planning, configure the Git-ignored `tests/Office/outlook.local.psd1` from the example in that directory. The plan checks local
+identity and paths without connecting to Outlook. For the live run, manually open only the pinned accountless profile in the dedicated
+standard Windows account. Its sole store must be the configured disposable default PST. The suite verifies the session, attaches a fresh
+scratch store and retains `%USERPROFILE%\WinkitOutlookLab\run-<id>` for inspection. Stop on failure and investigate any skipped checks.
 
 #### Generate Outlook test messages
 
